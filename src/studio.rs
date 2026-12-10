@@ -6,10 +6,13 @@
 //! Provides endpoints for:
 //! - Listing projects from EdgeFirst Studio
 //! - Getting auto-labeling labels (COCO 80 classes)
+//! - Listing datasets in a project
+//! - Listing annotation sets in a dataset
 
 use axum::extract::{Json, Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use edgefirst_client::DatasetID;
 use log::error;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -31,6 +34,20 @@ pub struct LabelInfo {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     #[serde(default)]
     pub default: bool,
+}
+
+/// Response for dataset list
+#[derive(Serialize, Deserialize)]
+pub struct DatasetInfo {
+    pub id: String,
+    pub name: String,
+}
+
+/// Response for annotation set list
+#[derive(Serialize, Deserialize)]
+pub struct AnnotationSetInfo {
+    pub id: String,
+    pub name: String,
 }
 
 /// Trait for accessing upload manager from server context
@@ -92,6 +109,119 @@ pub async fn list_project_labels<T: StudioContext>(
         Some(_client) => {
             let coco_labels = get_coco_labels();
             (StatusCode::OK, Json(coco_labels)).into_response()
+        }
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(UploadErrorResponse {
+                error: "Not authenticated with EdgeFirst Studio".to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/studio/projects/{id}/datasets - List datasets in a project
+pub async fn list_project_datasets<T: StudioContext>(
+    State(data): State<Arc<T>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let client_lock = data.upload_manager().client.read().await;
+
+    match &*client_lock {
+        Some(client) => {
+            // Parse project ID from path
+            match id.parse::<u64>() {
+                Ok(project_id) => {
+                    use edgefirst_client::ProjectID;
+                    match client.datasets(ProjectID::from(project_id), None).await {
+                        Ok(datasets) => {
+                            let dataset_infos: Vec<DatasetInfo> = datasets
+                                .into_iter()
+                                .map(|d| DatasetInfo {
+                                    id: d.id().value().to_string(),
+                                    name: d.name().to_string(),
+                                })
+                                .collect();
+                            (StatusCode::OK, Json(dataset_infos)).into_response()
+                        }
+                        Err(e) => {
+                            error!("Failed to fetch datasets: {}", e);
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(UploadErrorResponse {
+                                    error: format!("Failed to fetch datasets: {}", e),
+                                }),
+                            )
+                                .into_response()
+                        }
+                    }
+                }
+                Err(_) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(UploadErrorResponse {
+                        error: "Invalid project ID".to_string(),
+                    }),
+                )
+                    .into_response(),
+            }
+        }
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(UploadErrorResponse {
+                error: "Not authenticated with EdgeFirst Studio".to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/studio/datasets/{id}/annotation-sets - List annotation sets in a dataset
+pub async fn list_dataset_annotation_sets<T: StudioContext>(
+    State(data): State<Arc<T>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let client_lock = data.upload_manager().client.read().await;
+
+    match &*client_lock {
+        Some(client) => {
+            // Parse dataset ID from path
+            match id.parse::<u64>() {
+                Ok(dataset_id) => {
+                    match client
+                        .annotation_sets(DatasetID::from(dataset_id), None)
+                        .await
+                    {
+                        Ok(annotation_sets) => {
+                            let annotation_set_infos: Vec<AnnotationSetInfo> =
+                                annotation_sets
+                                    .into_iter()
+                                    .map(|a| AnnotationSetInfo {
+                                        id: a.id().to_string(),
+                                        name: a.name().to_string(),
+                                    })
+                                    .collect();
+                            (StatusCode::OK, Json(annotation_set_infos)).into_response()
+                        }
+                        Err(e) => {
+                            error!("Failed to fetch annotation sets: {}", e);
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(UploadErrorResponse {
+                                    error: format!("Failed to fetch annotation sets: {}", e),
+                                }),
+                            )
+                                .into_response()
+                        }
+                    }
+                }
+                Err(_) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(UploadErrorResponse {
+                        error: "Invalid dataset ID".to_string(),
+                    }),
+                )
+                    .into_response(),
+            }
         }
         None => (
             StatusCode::UNAUTHORIZED,

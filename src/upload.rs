@@ -53,9 +53,19 @@ pub enum UploadMode {
     Basic,
     Extended {
         project_id: u64,
-        labels: Vec<String>,
+        #[serde(default)]
         dataset_name: Option<String>,
+        #[serde(default)]
         dataset_description: Option<String>,
+        #[serde(default)]
+        annotation_set_name: Option<String>,
+        #[serde(default)]
+        labels: Vec<String>,
+    },
+    ExtendingExisting {
+        project_id: u64,
+        dataset_id: u64,
+        annotation_set_id: u64,
     },
 }
 
@@ -838,9 +848,10 @@ pub async fn upload_worker(
         }
         UploadMode::Extended {
             project_id,
-            labels,
             dataset_name,
             dataset_description,
+            annotation_set_name: _,
+            labels,
         } => {
             // Update state to Processing
             manager
@@ -848,7 +859,7 @@ pub async fn upload_worker(
                     upload_id,
                     UploadState::Processing,
                     100.0,
-                    "Processing - Restoring snapshot to dataset...",
+                    "Processing - Restoring snapshot to new dataset...",
                     Some(snapshot_id),
                     None,
                     None,
@@ -906,6 +917,78 @@ pub async fn upload_worker(
                         )
                         .await?;
                     return Err(anyhow::anyhow!("Restore failed: {}", e));
+                }
+            }
+        }
+        UploadMode::ExtendingExisting {
+            project_id,
+            dataset_id,
+            annotation_set_id: _,
+        } => {
+            // Update state to Processing
+            manager
+                .update_task_state(
+                    upload_id,
+                    UploadState::Processing,
+                    100.0,
+                    "Processing - Restoring snapshot to existing dataset...",
+                    Some(snapshot_id),
+                    Some(*dataset_id),
+                    None,
+                )
+                .await?;
+
+            // Restore snapshot to existing dataset
+            let result = client
+                .restore_snapshot(
+                    ProjectID::from(*project_id),
+                    SnapshotID::from(snapshot_id),
+                    &[], // All topics
+                    &[], // No labels for existing dataset mode
+                    false, // autodepth
+                    None, // No dataset name for existing
+                    None, // No dataset description for existing
+                )
+                .await;
+
+            match result {
+                Ok(_restore_result) => {
+                    // Successfully restored to existing dataset
+                    manager
+                        .update_task_state(
+                            upload_id,
+                            UploadState::Completed,
+                            100.0,
+                            &format!(
+                                "Completed - Snapshot: {}, added to Dataset: {}",
+                                snapshot_id, dataset_id
+                            ),
+                            Some(snapshot_id),
+                            Some(*dataset_id),
+                            None,
+                        )
+                        .await?;
+                    // Clean up status file after successful completion
+                    UploadManager::delete_status_file(&mcap_path).await;
+                    info!(
+                        "Task {} completed (ExtendingExisting mode) - Snapshot: {}, Dataset: {}",
+                        upload_id.0, snapshot_id, dataset_id
+                    );
+                }
+                Err(e) => {
+                    error!("Snapshot restore to existing dataset failed for task {}: {}", upload_id.0, e);
+                    manager
+                        .update_task_state(
+                            upload_id,
+                            UploadState::Failed,
+                            100.0,
+                            "Snapshot uploaded but restore to existing dataset failed",
+                            Some(snapshot_id),
+                            Some(*dataset_id),
+                            Some(format!("Restore failed: {}", e)),
+                        )
+                        .await?;
+                    return Err(anyhow::anyhow!("Restore to existing dataset failed: {}", e));
                 }
             }
         }
@@ -1074,6 +1157,7 @@ mod tests {
             labels: vec!["person".to_string(), "car".to_string()],
             dataset_name: Some("Test Dataset".to_string()),
             dataset_description: None,
+            annotation_set_name: None,
         };
 
         let serialized = serde_json::to_string(&mode).expect("Failed to serialize");
@@ -1089,11 +1173,13 @@ mod tests {
                 labels,
                 dataset_name,
                 dataset_description,
+                annotation_set_name,
             } => {
                 assert_eq!(project_id, 123);
                 assert_eq!(labels, vec!["person", "car"]);
                 assert_eq!(dataset_name, Some("Test Dataset".to_string()));
                 assert!(dataset_description.is_none());
+                assert!(annotation_set_name.is_none());
             }
             _ => panic!("Expected Extended mode"),
         }

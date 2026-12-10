@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `GET /api/studio/projects/{id}/datasets` - List datasets in a project from EdgeFirst Studio. Used by the web UI to populate the existing dataset dropdown in the Extended upload modal.
+- `GET /api/studio/datasets/{id}/annotation-sets` - List annotation sets in a dataset from EdgeFirst Studio. Used by the web UI to populate the annotation set selector.
+- `UploadMode::ExtendingExisting` variant - Support uploading MCAP to an existing dataset. The backend calls `restore_snapshot()` with the target dataset_id parameter.
+- `annotation_set_name` field to `UploadMode::Extended` - Captures the annotation set selection for new dataset uploads (reserved for future use).
+
+### Changed
+
+- `UploadMode::Extended` fields now use `#[serde(default)]` for backward compatibility with clients that don't send the new `annotation_set_name` field.
+- Upload state messages now distinguish between "Restoring snapshot to new dataset..." and "Restoring snapshot to existing dataset..." modes to aid debugging.
+
 ## [4.4.1] - 2026-10-21
 
 ### Fixed

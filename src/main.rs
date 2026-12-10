@@ -38,7 +38,10 @@ use edgefirst_websrv::{
     services::{get_all_services, update_service},
     shutdown::ShutdownCoordinator,
     storage::{check_storage_availability, StorageContext},
-    studio::{list_project_labels, list_studio_projects, StudioContext},
+    studio::{
+        list_dataset_annotation_sets, list_project_datasets, list_project_labels,
+        list_studio_projects, StudioContext,
+    },
     topics::{
         topic_status_handler, BridgeObserver, LivenessConfig, TopicLiveness, TopicStatusContext,
         BUILTIN_TOPICS,
@@ -273,6 +276,14 @@ fn common_routes(ctx: Arc<ServerContext>) -> Router {
         .route(
             "/api/studio/projects/{id}/labels",
             get(list_project_labels::<ServerContext>),
+        )
+        .route(
+            "/api/studio/projects/{id}/datasets",
+            get(list_project_datasets::<ServerContext>),
+        )
+        .route(
+            "/api/studio/datasets/{id}/annotation-sets",
+            get(list_dataset_annotation_sets::<ServerContext>),
         )
         // Service config: GET reads, POST writes
         .route("/api/config/{service}", post(set_config))

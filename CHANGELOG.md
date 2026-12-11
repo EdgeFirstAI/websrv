@@ -13,10 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GET /api/studio/datasets/{id}/annotation-sets` - List annotation sets in a dataset from EdgeFirst Studio. Used by the web UI to populate the annotation set selector.
 - `UploadMode::ExtendingExisting` variant - Support uploading MCAP to an existing dataset. The backend calls `restore_snapshot()` with the target dataset_id parameter.
 - `annotation_set_name` field to `UploadMode::Extended` - Captures the annotation set selection for new dataset uploads (reserved for future use).
+- `GET /api/studio/projects/{id}/experiments` - List experiments in a project from EdgeFirst Studio. Used by the web UI to populate the Experiment dropdown of the Custom Model annotation source.
+- `GET /api/studio/experiments/{id}/training-sessions` - List training sessions in an experiment from EdgeFirst Studio. Used to populate the Training Session dropdown.
+- `GET /api/studio/training-sessions/{id}/artifacts` - List model artifacts in a training session from EdgeFirst Studio. Used to populate the model (`*.onnx`) dropdown.
+- `GET /api/studio/coco-classes` - Return the 80 COCO class labels used by the YOLOx COCO annotation source.
+- `annotation_source`, `custom_model_artifact_id`, `labels` and `depth_generation` fields on `UploadMode::Extended` and `UploadMode::ExtendingExisting`. They are accepted and parsed, but do not yet change the upload command; they are reserved for the client `--autolabel`, `--model-session`, `--model-artifact` and `--autodepth` options.
 
 ### Changed
 
 - `UploadMode::Extended` fields now use `#[serde(default)]` for backward compatibility with clients that don't send the new `annotation_set_name` field.
+- The experiment, training-session and artifact endpoints accept the decimal IDs returned by the list endpoints (e.g. `2872`). Previously they required the `p-`/`exp-`/`t-` prefixed hex form, which caused "Invalid project ID format" errors in the web UI.
 - Upload state messages now distinguish between "Restoring snapshot to new dataset..." and "Restoring snapshot to existing dataset..." modes to aid debugging.
 
 ## [4.4.1] - 2026-10-21

@@ -61,11 +61,25 @@ pub enum UploadMode {
         annotation_set_name: Option<String>,
         #[serde(default)]
         labels: Vec<String>,
+        #[serde(default)]
+        annotation_source: String,
+        #[serde(default)]
+        custom_model_artifact_id: Option<String>,
+        #[serde(default)]
+        depth_generation: bool,
     },
     ExtendingExisting {
         project_id: u64,
         dataset_id: u64,
         annotation_set_id: u64,
+        #[serde(default)]
+        annotation_source: String,
+        #[serde(default)]
+        custom_model_artifact_id: Option<String>,
+        #[serde(default)]
+        labels: Vec<String>,
+        #[serde(default)]
+        depth_generation: bool,
     },
 }
 
@@ -852,6 +866,9 @@ pub async fn upload_worker(
             dataset_description,
             annotation_set_name: _,
             labels,
+            annotation_source: _,
+            custom_model_artifact_id: _,
+            depth_generation: _,
         } => {
             // Update state to Processing
             manager
@@ -924,6 +941,10 @@ pub async fn upload_worker(
             project_id,
             dataset_id,
             annotation_set_id: _,
+            annotation_source: _,
+            custom_model_artifact_id: _,
+            labels: _,
+            depth_generation: _,
         } => {
             // Update state to Processing
             manager

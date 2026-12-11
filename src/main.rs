@@ -39,8 +39,9 @@ use edgefirst_websrv::{
     shutdown::ShutdownCoordinator,
     storage::{check_storage_availability, StorageContext},
     studio::{
-        list_dataset_annotation_sets, list_project_datasets, list_project_labels,
-        list_studio_projects, StudioContext,
+        get_coco_classes, list_dataset_annotation_sets, list_experiment_training_sessions,
+        list_project_datasets, list_project_experiments, list_project_labels,
+        list_studio_projects, list_training_session_artifacts, StudioContext,
     },
     topics::{
         topic_status_handler, BridgeObserver, LivenessConfig, TopicLiveness, TopicStatusContext,
@@ -282,8 +283,24 @@ fn common_routes(ctx: Arc<ServerContext>) -> Router {
             get(list_project_datasets::<ServerContext>),
         )
         .route(
+            "/api/studio/projects/{id}/experiments",
+            get(list_project_experiments::<ServerContext>),
+        )
+        .route(
             "/api/studio/datasets/{id}/annotation-sets",
             get(list_dataset_annotation_sets::<ServerContext>),
+        )
+        .route(
+            "/api/studio/experiments/{id}/training-sessions",
+            get(list_experiment_training_sessions::<ServerContext>),
+        )
+        .route(
+            "/api/studio/training-sessions/{id}/artifacts",
+            get(list_training_session_artifacts::<ServerContext>),
+        )
+        .route(
+            "/api/studio/coco-classes",
+            get(get_coco_classes::<ServerContext>),
         )
         // Service config: GET reads, POST writes
         .route("/api/config/{service}", post(set_config))

@@ -120,6 +120,28 @@ pub async fn list_project_labels<T: StudioContext>(
     }
 }
 
+/// GET /api/studio/coco-classes - Get COCO dataset classes for YOLOx auto-labeling
+/// Returns the 80 COCO dataset labels used by YOLOX for auto-annotation.
+pub async fn get_coco_classes<T: StudioContext>(
+    State(data): State<Arc<T>>,
+) -> impl IntoResponse {
+    let client_lock = data.upload_manager().client.read().await;
+
+    match &*client_lock {
+        Some(_client) => {
+            let coco_labels = get_coco_labels();
+            (StatusCode::OK, Json(coco_labels)).into_response()
+        }
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(UploadErrorResponse {
+                error: "Not authenticated with EdgeFirst Studio".to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
 /// GET /api/studio/projects/{id}/datasets - List datasets in a project
 pub async fn list_project_datasets<T: StudioContext>(
     State(data): State<Arc<T>>,
@@ -650,6 +672,180 @@ pub fn get_coco_labels() -> Vec<LabelInfo> {
             default: false,
         },
     ]
+}
+
+/// GET /api/studio/projects/{id}/experiments - List experiments in a project
+pub async fn list_project_experiments<T: StudioContext>(
+    State(data): State<Arc<T>>,
+    Path(project_id_str): Path<String>,
+) -> impl IntoResponse {
+    let client_lock = data.upload_manager().client.read().await;
+
+    match &*client_lock {
+        Some(client) => {
+            // Parse project ID
+            let project_id = match project_id_str.parse::<u64>() {
+                Ok(id) => edgefirst_client::ProjectID::from(id),
+                Err(_) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(UploadErrorResponse {
+                            error: "Invalid project ID format".to_string(),
+                        }),
+                    )
+                        .into_response()
+                }
+            };
+
+            match client.experiments(project_id, None).await {
+                Ok(experiments) => {
+                    // Map experiments to response format
+                    let experiment_infos: Vec<ProjectInfo> = experiments
+                        .into_iter()
+                        .map(|e| ProjectInfo {
+                            id: e.id().value().to_string(),
+                            name: e.name().to_string(),
+                        })
+                        .collect();
+                    (StatusCode::OK, Json(experiment_infos)).into_response()
+                }
+                Err(e) => {
+                    error!("Failed to fetch experiments: {}", e);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(UploadErrorResponse {
+                            error: format!("Failed to fetch experiments: {}", e),
+                        }),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(UploadErrorResponse {
+                error: "Not authenticated with EdgeFirst Studio".to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/studio/experiments/{id}/training-sessions - List training sessions in an experiment
+pub async fn list_experiment_training_sessions<T: StudioContext>(
+    State(data): State<Arc<T>>,
+    Path(experiment_id_str): Path<String>,
+) -> impl IntoResponse {
+    let client_lock = data.upload_manager().client.read().await;
+
+    match &*client_lock {
+        Some(client) => {
+            // Parse experiment ID
+            let experiment_id = match experiment_id_str.parse::<u64>() {
+                Ok(id) => edgefirst_client::ExperimentID::from(id),
+                Err(_) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(UploadErrorResponse {
+                            error: "Invalid experiment ID format".to_string(),
+                        }),
+                    )
+                        .into_response()
+                }
+            };
+
+            // Fetch training sessions from client
+            match client.training_sessions(experiment_id, None).await {
+                Ok(sessions) => {
+                    // Map sessions to response format
+                    let session_infos: Vec<ProjectInfo> = sessions
+                        .into_iter()
+                        .map(|s| ProjectInfo {
+                            id: s.id().value().to_string(),
+                            name: s.name().to_string(),
+                        })
+                        .collect();
+                    (StatusCode::OK, Json(session_infos)).into_response()
+                }
+                Err(e) => {
+                    error!("Failed to fetch training sessions: {}", e);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(UploadErrorResponse {
+                            error: format!("Failed to fetch training sessions: {}", e),
+                        }),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(UploadErrorResponse {
+                error: "Not authenticated with EdgeFirst Studio".to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/studio/training-sessions/{id}/artifacts - List artifacts in a training session
+pub async fn list_training_session_artifacts<T: StudioContext>(
+    State(data): State<Arc<T>>,
+    Path(session_id_str): Path<String>,
+) -> impl IntoResponse {
+    let client_lock = data.upload_manager().client.read().await;
+
+    match &*client_lock {
+        Some(client) => {
+            // Parse training session ID
+            let session_id = match session_id_str.parse::<u64>() {
+                Ok(id) => edgefirst_client::TrainingSessionID::from(id),
+                Err(_) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(UploadErrorResponse {
+                            error: "Invalid training session ID format".to_string(),
+                        }),
+                    )
+                        .into_response()
+                }
+            };
+
+            // Fetch artifacts from client
+            match client.artifacts(session_id).await {
+                Ok(artifacts) => {
+                    // Map artifacts to response format
+                    // Note: Artifact only has name and model_type, not id
+                    let artifact_infos: Vec<ProjectInfo> = artifacts
+                        .into_iter()
+                        .map(|a| ProjectInfo {
+                            id: a.name().to_string(),
+                            name: a.name().to_string(),
+                        })
+                        .collect();
+                    (StatusCode::OK, Json(artifact_infos)).into_response()
+                }
+                Err(e) => {
+                    error!("Failed to fetch artifacts: {}", e);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(UploadErrorResponse {
+                            error: format!("Failed to fetch artifacts: {}", e),
+                        }),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(UploadErrorResponse {
+                error: "Not authenticated with EdgeFirst Studio".to_string(),
+            }),
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]

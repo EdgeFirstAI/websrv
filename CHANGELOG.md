@@ -17,13 +17,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GET /api/studio/experiments/{id}/training-sessions` - List training sessions in an experiment from EdgeFirst Studio. Used to populate the Training Session dropdown.
 - `GET /api/studio/training-sessions/{id}/artifacts` - List model artifacts in a training session from EdgeFirst Studio. Used to populate the model (`*.onnx`) dropdown.
 - `GET /api/studio/coco-classes` - Return the 80 COCO class labels used by the YOLOx COCO annotation source.
-- `annotation_source`, `custom_model_artifact_id`, `labels` and `depth_generation` fields on `UploadMode::Extended` and `UploadMode::ExtendingExisting`. They are accepted and parsed, but do not yet change the upload command; they are reserved for the client `--autolabel`, `--model-session`, `--model-artifact` and `--autodepth` options.
+- `topics`, `fps` and `preferred_topic` fields on `UploadMode::Extended` and `UploadMode::ExtendingExisting`. An empty `topics` list imports every topic kind (no `--topics`), `fps` sets the frame rate (omitted or `0` keeps the MCAP's recorded rate, no `--fps`), and `preferred_topic` sets the MCAP topic that drives the output (blank means no `--preferred-topic`).
+- `labels` (COCO auto-annotation, `--autolabel`) and `depth_generation` (`--autodepth`) now reach the client on both upload modes. With no labels, annotations stored in the snapshot are imported.
+- `annotation_source` and `custom_model_artifact_id` fields on `UploadMode::Extended` and `UploadMode::ExtendingExisting`. They are accepted and parsed but do not yet change the upload command; they are reserved for the client `--model-session` and `--model-artifact` options.
 
 ### Changed
 
 - `UploadMode::Extended` fields now use `#[serde(default)]` for backward compatibility with clients that don't send the new `annotation_set_name` field.
 - The experiment, training-session and artifact endpoints accept the decimal IDs returned by the list endpoints (e.g. `2872`). Previously they required the `p-`/`exp-`/`t-` prefixed hex form, which caused "Invalid project ID format" errors in the web UI.
 - Upload state messages now distinguish between "Restoring snapshot to new dataset..." and "Restoring snapshot to existing dataset..." modes to aid debugging.
+- Updated edgefirst-client to 2.23.0. Snapshot restore now takes a `SnapshotRestoreOptions` value, which is how the topic, FPS and preferred-topic options reach the client; 2.16.1 fixed the FPS at 1 and had no preferred-topic option.
+
+### Fixed
+
+- `depth_generation` is sent as `--autodepth` for existing-dataset uploads too. Previously `UploadMode::ExtendingExisting` always disabled autodepth.
+- Existing-dataset uploads no longer ignore the `labels` list.
 
 ## [4.4.1] - 2026-10-21
 

@@ -218,7 +218,7 @@ pub async fn list_dataset_annotation_sets<T: StudioContext>(
                                 annotation_sets
                                     .into_iter()
                                     .map(|a| AnnotationSetInfo {
-                                        id: a.id().to_string(),
+                                        id: a.id().value().to_string(),
                                         name: a.name().to_string(),
                                     })
                                     .collect();

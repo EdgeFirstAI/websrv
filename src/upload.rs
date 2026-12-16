@@ -119,7 +119,7 @@ async fn create_named_destination(
     annotation_set_name: &str,
 ) -> Result<RestoreDestination, edgefirst_client::Error> {
     let dataset_id = client
-        .create_dataset(&project_id.value().to_string(), dataset_name, dataset_description)
+        .create_dataset(&project_id.to_string(), dataset_name, dataset_description)
         .await?;
     let annotation_set_id = client
         .create_annotation_set(dataset_id, annotation_set_name, None)

@@ -12,7 +12,10 @@ use axum::extract::{Json, Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
-use edgefirst_client::{Client, Progress, ProjectID, SnapshotID};
+use edgefirst_client::{
+    AnnotationSetID, Client, DatasetID, Progress, ProjectID, RestoreAnnotations,
+    RestoreDestination, SnapshotID, SnapshotRestoreOptions,
+};
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -53,10 +56,105 @@ pub enum UploadMode {
     Basic,
     Extended {
         project_id: u64,
-        labels: Vec<String>,
+        #[serde(default)]
         dataset_name: Option<String>,
+        #[serde(default)]
         dataset_description: Option<String>,
+        #[serde(default)]
+        annotation_set_name: Option<String>,
+        #[serde(default)]
+        labels: Vec<String>,
+        #[serde(default)]
+        annotation_source: String,
+        #[serde(default)]
+        custom_model_artifact_id: Option<String>,
+        #[serde(default)]
+        depth_generation: bool,
+        /// Topic kinds to import (e.g. `camera_h264`); empty imports all.
+        #[serde(default)]
+        topics: Vec<String>,
+        /// Frames per second to import; `None` uses the MCAP's recorded FPS.
+        #[serde(default)]
+        fps: Option<u64>,
+        /// MCAP topic path that drives the output; `None` lets the client choose.
+        #[serde(default)]
+        preferred_topic: Option<String>,
     },
+    ExtendingExisting {
+        project_id: u64,
+        dataset_id: u64,
+        annotation_set_id: u64,
+        #[serde(default)]
+        annotation_source: String,
+        #[serde(default)]
+        custom_model_artifact_id: Option<String>,
+        #[serde(default)]
+        labels: Vec<String>,
+        #[serde(default)]
+        depth_generation: bool,
+        /// Topic kinds to import (e.g. `camera_h264`); empty imports all.
+        #[serde(default)]
+        topics: Vec<String>,
+        /// Frames per second to import; `None` uses the MCAP's recorded FPS.
+        #[serde(default)]
+        fps: Option<u64>,
+        /// MCAP topic path that drives the output; `None` lets the client choose.
+        #[serde(default)]
+        preferred_topic: Option<String>,
+    },
+}
+
+/// Creates the dataset and a named annotation set on it, so the restore can
+/// target that set (the client's `NewDataset` destination cannot name one).
+async fn create_named_destination(
+    client: &Client,
+    project_id: ProjectID,
+    dataset_name: &str,
+    dataset_description: Option<&str>,
+    annotation_set_name: &str,
+) -> Result<RestoreDestination, edgefirst_client::Error> {
+    let dataset_id = client
+        .create_dataset(&project_id.to_string(), dataset_name, dataset_description)
+        .await?;
+    let annotation_set_id = client
+        .create_annotation_set(dataset_id, annotation_set_name, None)
+        .await?;
+    Ok(RestoreDestination::ExistingDataset {
+        dataset_id,
+        annotation_set_id: Some(annotation_set_id),
+    })
+}
+
+/// Builds the client restore options for an upload mode.
+///
+/// Labels select COCO auto-annotation (AGTG); with no labels the annotations
+/// stored in the snapshot are imported. A zero FPS or an empty preferred topic
+/// means unset, so the client keeps its default.
+fn restore_options(
+    destination: RestoreDestination,
+    labels: &[String],
+    topics: &[String],
+    fps: Option<u64>,
+    preferred_topic: Option<&str>,
+    autodepth: bool,
+) -> SnapshotRestoreOptions {
+    let annotations = if labels.is_empty() {
+        RestoreAnnotations::FromSnapshot
+    } else {
+        RestoreAnnotations::Coco(labels.to_vec())
+    };
+    let mut options = SnapshotRestoreOptions::new()
+        .with_destination(destination)
+        .with_topics(topics)
+        .with_annotations(annotations)
+        .with_autodepth(autodepth);
+    if let Some(fps) = fps.filter(|&fps| fps > 0) {
+        options = options.with_fps(fps);
+    }
+    if let Some(topic) = preferred_topic.map(str::trim).filter(|t| !t.is_empty()) {
+        options = options.with_preferred_topic(topic);
+    }
+    options
 }
 
 /// Task lifecycle states
@@ -838,9 +936,16 @@ pub async fn upload_worker(
         }
         UploadMode::Extended {
             project_id,
-            labels,
             dataset_name,
             dataset_description,
+            annotation_set_name,
+            labels,
+            annotation_source: _,
+            custom_model_artifact_id: _,
+            depth_generation,
+            topics,
+            fps,
+            preferred_topic,
         } => {
             // Update state to Processing
             manager
@@ -848,7 +953,7 @@ pub async fn upload_worker(
                     upload_id,
                     UploadState::Processing,
                     100.0,
-                    "Processing - Restoring snapshot to dataset...",
+                    "Processing - Restoring snapshot to new dataset...",
                     Some(snapshot_id),
                     None,
                     None,
@@ -856,17 +961,55 @@ pub async fn upload_worker(
                 .await?;
 
             // Restore snapshot to dataset with auto-labeling
-            let result = client
-                .restore_snapshot(
-                    ProjectID::from(*project_id),
-                    SnapshotID::from(snapshot_id),
-                    &[], // All topics
+            let result = async {
+                let destination = match annotation_set_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                {
+                    Some(set_name) => {
+                        // Match the client's default: an unnamed dataset takes the snapshot file's name.
+                        let fallback_name = mcap_path
+                            .file_stem()
+                            .map(|stem| stem.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let name = dataset_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or(fallback_name);
+                        create_named_destination(
+                            &client,
+                            ProjectID::from(*project_id),
+                            &name,
+                            dataset_description.as_deref(),
+                            set_name,
+                        )
+                        .await?
+                    }
+                    None => RestoreDestination::NewDataset {
+                        name: dataset_name.clone(),
+                        description: dataset_description.clone(),
+                    },
+                };
+                let options = restore_options(
+                    destination,
                     labels,
-                    false, // autodepth
-                    dataset_name.as_deref(),
-                    dataset_description.as_deref(),
-                )
-                .await;
+                    topics,
+                    *fps,
+                    preferred_topic.as_deref(),
+                    *depth_generation,
+                );
+                client
+                    .restore_snapshot(
+                        ProjectID::from(*project_id),
+                        SnapshotID::from(snapshot_id),
+                        &options,
+                    )
+                    .await
+            }
+            .await;
 
             match result {
                 Ok(restore_result) => {
@@ -906,6 +1049,95 @@ pub async fn upload_worker(
                         )
                         .await?;
                     return Err(anyhow::anyhow!("Restore failed: {}", e));
+                }
+            }
+        }
+        UploadMode::ExtendingExisting {
+            project_id,
+            dataset_id,
+            annotation_set_id,
+            annotation_source: _,
+            custom_model_artifact_id: _,
+            labels,
+            depth_generation,
+            topics,
+            fps,
+            preferred_topic,
+        } => {
+            // Update state to Processing
+            manager
+                .update_task_state(
+                    upload_id,
+                    UploadState::Processing,
+                    100.0,
+                    "Processing - Restoring snapshot to existing dataset...",
+                    Some(snapshot_id),
+                    Some(*dataset_id),
+                    None,
+                )
+                .await?;
+
+            // Restore snapshot to existing dataset
+            let options = restore_options(
+                RestoreDestination::ExistingDataset {
+                    dataset_id: DatasetID::from(*dataset_id),
+                    annotation_set_id: Some(AnnotationSetID::from(*annotation_set_id)),
+                },
+                labels,
+                topics,
+                *fps,
+                preferred_topic.as_deref(),
+                *depth_generation,
+            );
+            let result = client
+                .restore_snapshot(
+                    ProjectID::from(*project_id),
+                    SnapshotID::from(snapshot_id),
+                    &options,
+                )
+                .await;
+
+            match result {
+                Ok(_restore_result) => {
+                    // Successfully restored to existing dataset
+                    manager
+                        .update_task_state(
+                            upload_id,
+                            UploadState::Completed,
+                            100.0,
+                            &format!(
+                                "Completed - Snapshot: {}, added to Dataset: {}",
+                                snapshot_id, dataset_id
+                            ),
+                            Some(snapshot_id),
+                            Some(*dataset_id),
+                            None,
+                        )
+                        .await?;
+                    // Clean up status file after successful completion
+                    UploadManager::delete_status_file(&mcap_path).await;
+                    info!(
+                        "Task {} completed (ExtendingExisting mode) - Snapshot: {}, Dataset: {}",
+                        upload_id.0, snapshot_id, dataset_id
+                    );
+                }
+                Err(e) => {
+                    error!(
+                        "Snapshot restore to existing dataset failed for task {}: {}",
+                        upload_id.0, e
+                    );
+                    manager
+                        .update_task_state(
+                            upload_id,
+                            UploadState::Failed,
+                            100.0,
+                            "Snapshot uploaded but restore to existing dataset failed",
+                            Some(snapshot_id),
+                            Some(*dataset_id),
+                            Some(format!("Restore failed: {}", e)),
+                        )
+                        .await?;
+                    return Err(anyhow::anyhow!("Restore to existing dataset failed: {}", e));
                 }
             }
         }
@@ -1074,6 +1306,13 @@ mod tests {
             labels: vec!["person".to_string(), "car".to_string()],
             dataset_name: Some("Test Dataset".to_string()),
             dataset_description: None,
+            annotation_set_name: None,
+            annotation_source: String::new(),
+            custom_model_artifact_id: None,
+            depth_generation: false,
+            topics: vec!["camera_h264".to_string()],
+            fps: Some(5),
+            preferred_topic: Some("/camera/h264".to_string()),
         };
 
         let serialized = serde_json::to_string(&mode).expect("Failed to serialize");
@@ -1089,14 +1328,122 @@ mod tests {
                 labels,
                 dataset_name,
                 dataset_description,
+                annotation_set_name,
+                topics,
+                fps,
+                preferred_topic,
+                ..
             } => {
                 assert_eq!(project_id, 123);
                 assert_eq!(labels, vec!["person", "car"]);
                 assert_eq!(dataset_name, Some("Test Dataset".to_string()));
                 assert!(dataset_description.is_none());
+                assert!(annotation_set_name.is_none());
+                assert_eq!(topics, vec!["camera_h264"]);
+                assert_eq!(fps, Some(5));
+                assert_eq!(preferred_topic, Some("/camera/h264".to_string()));
             }
             _ => panic!("Expected Extended mode"),
         }
+    }
+
+    #[test]
+    fn test_upload_mode_extended_accepts_legacy_payload() {
+        let mode: UploadMode =
+            serde_json::from_value(json!({ "type": "Extended", "project_id": 7 }))
+                .expect("Failed to deserialize");
+
+        match mode {
+            UploadMode::Extended {
+                labels,
+                topics,
+                fps,
+                depth_generation,
+                ..
+            } => {
+                assert!(labels.is_empty());
+                assert!(topics.is_empty());
+                assert!(fps.is_none());
+                assert!(!depth_generation);
+            }
+            _ => panic!("Expected Extended mode"),
+        }
+    }
+
+    #[test]
+    fn test_restore_options_treats_zero_fps_and_blank_topic_as_unset() {
+        let options = restore_options(
+            RestoreDestination::default(),
+            &[],
+            &["camera_h264".to_string()],
+            Some(0),
+            Some("   "),
+            false,
+        );
+
+        assert_eq!(options.fps, None);
+        assert_eq!(options.preferred_topic, None);
+        assert_eq!(options.annotations, RestoreAnnotations::FromSnapshot);
+        assert_eq!(options.topics, vec!["camera_h264"]);
+    }
+
+    #[test]
+    fn test_restore_options_applies_labels_fps_topic_and_autodepth() {
+        let destination = RestoreDestination::ExistingDataset {
+            dataset_id: DatasetID::from(10),
+            annotation_set_id: None,
+        };
+        let options = restore_options(
+            destination.clone(),
+            &["person".to_string()],
+            &[],
+            Some(5),
+            Some(" /camera/h264 "),
+            true,
+        );
+
+        assert_eq!(options.destination, destination);
+        assert_eq!(
+            options.annotations,
+            RestoreAnnotations::Coco(vec!["person".to_string()])
+        );
+        assert_eq!(options.fps, Some(5));
+        assert_eq!(options.preferred_topic.as_deref(), Some("/camera/h264"));
+        assert!(options.autodepth);
+    }
+
+    #[tokio::test]
+    async fn test_create_named_destination_targets_new_annotation_set() {
+        let studio = crate::test_support::MockStudio::start(&[
+            ("dataset.create", json!({ "id": 10 })),
+            ("annset.add", json!({ "id": 20 })),
+        ])
+        .await;
+
+        let destination = create_named_destination(
+            &studio.client(),
+            ProjectID::from(0xb48),
+            "Drive",
+            Some("Morning run"),
+            "Ground truth",
+        )
+        .await
+        .expect("create destination");
+
+        assert_eq!(
+            destination,
+            RestoreDestination::ExistingDataset {
+                dataset_id: DatasetID::from(10),
+                annotation_set_id: Some(edgefirst_client::AnnotationSetID::from(20)),
+            }
+        );
+        let dataset = &studio.params("dataset.create")[0];
+        assert_eq!(dataset["project_id"], "p-b48");
+        assert_eq!(dataset["name"], "Drive");
+        assert_eq!(dataset["description"], "Morning run");
+        let annotation_set = &studio.params("annset.add")[0];
+        assert_eq!(annotation_set["dataset_id"], 10);
+        assert_eq!(annotation_set["name"], "Ground truth");
     }
 
     #[test]

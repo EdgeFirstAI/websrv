@@ -109,6 +109,27 @@ pub enum UploadMode {
 /// Labels select COCO auto-annotation (AGTG); with no labels the annotations
 /// stored in the snapshot are imported. A zero FPS or an empty preferred topic
 /// means unset, so the client keeps its default.
+/// Creates the dataset and a named annotation set on it, so the restore can
+/// target that set (the client's `NewDataset` destination cannot name one).
+async fn create_named_destination(
+    client: &Client,
+    project_id: ProjectID,
+    dataset_name: &str,
+    dataset_description: Option<&str>,
+    annotation_set_name: &str,
+) -> Result<RestoreDestination, edgefirst_client::Error> {
+    let dataset_id = client
+        .create_dataset(&project_id.value().to_string(), dataset_name, dataset_description)
+        .await?;
+    let annotation_set_id = client
+        .create_annotation_set(dataset_id, annotation_set_name, None)
+        .await?;
+    Ok(RestoreDestination::ExistingDataset {
+        dataset_id,
+        annotation_set_id: Some(annotation_set_id),
+    })
+}
+
 fn restore_options(
     destination: RestoreDestination,
     labels: &[String],
@@ -917,7 +938,7 @@ pub async fn upload_worker(
             project_id,
             dataset_name,
             dataset_description,
-            annotation_set_name: _,
+            annotation_set_name,
             labels,
             annotation_source: _,
             custom_model_artifact_id: _,
@@ -940,24 +961,55 @@ pub async fn upload_worker(
                 .await?;
 
             // Restore snapshot to dataset with auto-labeling
-            let options = restore_options(
-                RestoreDestination::NewDataset {
-                    name: dataset_name.clone(),
-                    description: dataset_description.clone(),
-                },
-                labels,
-                topics,
-                *fps,
-                preferred_topic.as_deref(),
-                *depth_generation,
-            );
-            let result = client
-                .restore_snapshot(
-                    ProjectID::from(*project_id),
-                    SnapshotID::from(snapshot_id),
-                    &options,
-                )
-                .await;
+            let result = async {
+                let destination = match annotation_set_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                {
+                    Some(set_name) => {
+                        // Match the client's default: an unnamed dataset takes the snapshot file's name.
+                        let fallback_name = mcap_path
+                            .file_stem()
+                            .map(|stem| stem.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let name = dataset_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or(fallback_name);
+                        create_named_destination(
+                            &client,
+                            ProjectID::from(*project_id),
+                            &name,
+                            dataset_description.as_deref(),
+                            set_name,
+                        )
+                        .await?
+                    }
+                    None => RestoreDestination::NewDataset {
+                        name: dataset_name.clone(),
+                        description: dataset_description.clone(),
+                    },
+                };
+                let options = restore_options(
+                    destination,
+                    labels,
+                    topics,
+                    *fps,
+                    preferred_topic.as_deref(),
+                    *depth_generation,
+                );
+                client
+                    .restore_snapshot(
+                        ProjectID::from(*project_id),
+                        SnapshotID::from(snapshot_id),
+                        &options,
+                    )
+                    .await
+            }
+            .await;
 
             match result {
                 Ok(restore_result) => {
@@ -1006,7 +1058,7 @@ pub async fn upload_worker(
             annotation_set_id,
             annotation_source: _,
             custom_model_artifact_id: _,
-            labels: _,
+            labels,
             depth_generation,
             topics,
             fps,
@@ -1031,7 +1083,7 @@ pub async fn upload_worker(
                     dataset_id: DatasetID::from(*dataset_id),
                     annotation_set_id: Some(AnnotationSetID::from(*annotation_set_id)),
                 },
-                &[], // No labels for existing dataset mode
+                labels,
                 topics,
                 *fps,
                 preferred_topic.as_deref(),

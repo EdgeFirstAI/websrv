@@ -122,9 +122,7 @@ pub async fn list_project_labels<T: StudioContext>(
 
 /// GET /api/studio/coco-classes - Get COCO dataset classes for YOLOx auto-labeling
 /// Returns the 80 COCO dataset labels used by YOLOX for auto-annotation.
-pub async fn get_coco_classes<T: StudioContext>(
-    State(data): State<Arc<T>>,
-) -> impl IntoResponse {
+pub async fn get_coco_classes<T: StudioContext>(State(data): State<Arc<T>>) -> impl IntoResponse {
     let client_lock = data.upload_manager().client.read().await;
 
     match &*client_lock {
@@ -850,6 +848,180 @@ pub async fn list_training_session_artifacts<T: StudioContext>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::MockStudio;
+    use crate::websocket::MessageStream;
+    use axum::response::Response;
+    use edgefirst_client::Client;
+    use serde_json::{json, Value};
+    use std::path::PathBuf;
+
+    struct TestContext(Arc<UploadManager>);
+
+    impl StudioContext for TestContext {
+        fn upload_manager(&self) -> &Arc<UploadManager> {
+            &self.0
+        }
+    }
+
+    async fn context(client: Option<Client>) -> State<Arc<TestContext>> {
+        let manager = UploadManager::new(PathBuf::from("."), Arc::new(MessageStream::new()));
+        *manager.client.write().await = client;
+        State(Arc::new(TestContext(Arc::new(manager))))
+    }
+
+    fn id(value: &str) -> Path<String> {
+        Path(value.to_string())
+    }
+
+    async fn parts(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        (status, serde_json::from_slice(&body).expect("JSON body"))
+    }
+
+    /// Calls every ID-taking endpoint added for the upload modal with `id`.
+    async fn call_id_endpoints(client: Option<Client>, value: &str) -> Vec<(StatusCode, Value)> {
+        let ctx = || context(client.clone());
+        vec![
+            parts(
+                list_project_datasets(ctx().await, id(value))
+                    .await
+                    .into_response(),
+            )
+            .await,
+            parts(
+                list_dataset_annotation_sets(ctx().await, id(value))
+                    .await
+                    .into_response(),
+            )
+            .await,
+            parts(
+                list_project_experiments(ctx().await, id(value))
+                    .await
+                    .into_response(),
+            )
+            .await,
+            parts(
+                list_experiment_training_sessions(ctx().await, id(value))
+                    .await
+                    .into_response(),
+            )
+            .await,
+            parts(
+                list_training_session_artifacts(ctx().await, id(value))
+                    .await
+                    .into_response(),
+            )
+            .await,
+        ]
+    }
+
+    #[tokio::test]
+    async fn test_studio_endpoints_require_authentication() {
+        let mut responses = call_id_endpoints(None, "7").await;
+        responses.push(parts(get_coco_classes(context(None).await).await.into_response()).await);
+
+        for (status, body) in responses {
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(body["error"], "Not authenticated with EdgeFirst Studio");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_studio_endpoints_reject_prefixed_ids() {
+        let studio = MockStudio::start(&[]).await;
+
+        for (status, _) in call_id_endpoints(Some(studio.client()), "p-b48").await {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_studio_endpoints_return_decimal_ids() {
+        let studio = MockStudio::start(&[
+            (
+                "dataset.list",
+                json!([{
+                    "id": 2872, "project_id": 7, "name": "Deer", "description": "",
+                    "cloud_key": "datasets/2872", "createdAt": "2026-01-02T03:04:05Z"
+                }]),
+            ),
+            (
+                "annset.list",
+                json!([{ "id": 2873, "dataset_id": 2872, "name": "annotations", "description": "" }]),
+            ),
+            (
+                "trainer.list2",
+                json!([{ "id": 2874, "project_id": 7, "name": "Detection", "description": "" }]),
+            ),
+            (
+                "trainer.session.list",
+                json!([{
+                    "id": 2875, "trainer_id": 2874, "model": "modelpack", "name": "Run 1",
+                    "description": "", "params": {},
+                    "docker_task": {
+                        "id": 2875, "name": "Run 1", "type": "trainer", "status": "complete",
+                        "manage_type": null, "instance_type": "mock",
+                        "date": "2026-01-02T03:04:05Z"
+                    }
+                }]),
+            ),
+            (
+                "trainer.get_artifacts",
+                json!([{ "name": "model.onnx", "modelType": "onnx" }]),
+            ),
+        ])
+        .await;
+
+        let bodies: Vec<Value> = call_id_endpoints(Some(studio.client()), "7")
+            .await
+            .into_iter()
+            .map(|(status, body)| {
+                assert_eq!(status, StatusCode::OK, "{body}");
+                body
+            })
+            .collect();
+
+        assert_eq!(
+            bodies,
+            vec![
+                json!([{ "id": "2872", "name": "Deer" }]),
+                json!([{ "id": "2873", "name": "annotations" }]),
+                json!([{ "id": "2874", "name": "Detection" }]),
+                json!([{ "id": "2875", "name": "Run 1" }]),
+                json!([{ "id": "model.onnx", "name": "model.onnx" }]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_studio_endpoints_report_studio_errors() {
+        let studio = MockStudio::start(&[]).await;
+
+        for (status, body) in call_id_endpoints(Some(studio.client()), "7").await {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(body["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Failed to fetch"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_coco_classes_endpoint_returns_labels() {
+        let studio = MockStudio::start(&[]).await;
+        let (status, body) = parts(
+            get_coco_classes(context(Some(studio.client())).await)
+                .await
+                .into_response(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_array().map(Vec::len), Some(80));
+    }
 
     #[test]
     fn test_coco_labels_expected_count() {

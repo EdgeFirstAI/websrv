@@ -104,11 +104,6 @@ pub enum UploadMode {
     },
 }
 
-/// Builds the client restore options for an upload mode.
-///
-/// Labels select COCO auto-annotation (AGTG); with no labels the annotations
-/// stored in the snapshot are imported. A zero FPS or an empty preferred topic
-/// means unset, so the client keeps its default.
 /// Creates the dataset and a named annotation set on it, so the restore can
 /// target that set (the client's `NewDataset` destination cannot name one).
 async fn create_named_destination(
@@ -130,6 +125,11 @@ async fn create_named_destination(
     })
 }
 
+/// Builds the client restore options for an upload mode.
+///
+/// Labels select COCO auto-annotation (AGTG); with no labels the annotations
+/// stored in the snapshot are imported. A zero FPS or an empty preferred topic
+/// means unset, so the client keeps its default.
 fn restore_options(
     destination: RestoreDestination,
     labels: &[String],
@@ -1122,7 +1122,10 @@ pub async fn upload_worker(
                     );
                 }
                 Err(e) => {
-                    error!("Snapshot restore to existing dataset failed for task {}: {}", upload_id.0, e);
+                    error!(
+                        "Snapshot restore to existing dataset failed for task {}: {}",
+                        upload_id.0, e
+                    );
                     manager
                         .update_task_state(
                             upload_id,
@@ -1342,6 +1345,105 @@ mod tests {
             }
             _ => panic!("Expected Extended mode"),
         }
+    }
+
+    #[test]
+    fn test_upload_mode_extended_accepts_legacy_payload() {
+        let mode: UploadMode =
+            serde_json::from_value(json!({ "type": "Extended", "project_id": 7 }))
+                .expect("Failed to deserialize");
+
+        match mode {
+            UploadMode::Extended {
+                labels,
+                topics,
+                fps,
+                depth_generation,
+                ..
+            } => {
+                assert!(labels.is_empty());
+                assert!(topics.is_empty());
+                assert!(fps.is_none());
+                assert!(!depth_generation);
+            }
+            _ => panic!("Expected Extended mode"),
+        }
+    }
+
+    #[test]
+    fn test_restore_options_treats_zero_fps_and_blank_topic_as_unset() {
+        let options = restore_options(
+            RestoreDestination::default(),
+            &[],
+            &["camera_h264".to_string()],
+            Some(0),
+            Some("   "),
+            false,
+        );
+
+        assert_eq!(options.fps, None);
+        assert_eq!(options.preferred_topic, None);
+        assert_eq!(options.annotations, RestoreAnnotations::FromSnapshot);
+        assert_eq!(options.topics, vec!["camera_h264"]);
+    }
+
+    #[test]
+    fn test_restore_options_applies_labels_fps_topic_and_autodepth() {
+        let destination = RestoreDestination::ExistingDataset {
+            dataset_id: DatasetID::from(10),
+            annotation_set_id: None,
+        };
+        let options = restore_options(
+            destination.clone(),
+            &["person".to_string()],
+            &[],
+            Some(5),
+            Some(" /camera/h264 "),
+            true,
+        );
+
+        assert_eq!(options.destination, destination);
+        assert_eq!(
+            options.annotations,
+            RestoreAnnotations::Coco(vec!["person".to_string()])
+        );
+        assert_eq!(options.fps, Some(5));
+        assert_eq!(options.preferred_topic.as_deref(), Some("/camera/h264"));
+        assert!(options.autodepth);
+    }
+
+    #[tokio::test]
+    async fn test_create_named_destination_targets_new_annotation_set() {
+        let studio = crate::test_support::MockStudio::start(&[
+            ("dataset.create", json!({ "id": 10 })),
+            ("annset.add", json!({ "id": 20 })),
+        ])
+        .await;
+
+        let destination = create_named_destination(
+            &studio.client(),
+            ProjectID::from(0xb48),
+            "Drive",
+            Some("Morning run"),
+            "Ground truth",
+        )
+        .await
+        .expect("create destination");
+
+        assert_eq!(
+            destination,
+            RestoreDestination::ExistingDataset {
+                dataset_id: DatasetID::from(10),
+                annotation_set_id: Some(edgefirst_client::AnnotationSetID::from(20)),
+            }
+        );
+        let dataset = &studio.params("dataset.create")[0];
+        assert_eq!(dataset["project_id"], "p-b48");
+        assert_eq!(dataset["name"], "Drive");
+        assert_eq!(dataset["description"], "Morning run");
+        let annotation_set = &studio.params("annset.add")[0];
+        assert_eq!(annotation_set["dataset_id"], 10);
+        assert_eq!(annotation_set["name"], "Ground truth");
     }
 
     #[test]

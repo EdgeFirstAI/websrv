@@ -17,6 +17,8 @@ pub mod services;
 pub mod shutdown;
 pub mod storage;
 pub mod studio;
+#[cfg(test)]
+mod test_support;
 pub mod topics;
 pub mod upload;
 pub mod websocket;

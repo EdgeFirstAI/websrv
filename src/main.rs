@@ -40,8 +40,8 @@ use edgefirst_websrv::{
     storage::{check_storage_availability, StorageContext},
     studio::{
         get_coco_classes, list_dataset_annotation_sets, list_experiment_training_sessions,
-        list_project_datasets, list_project_experiments, list_project_labels,
-        list_studio_projects, list_training_session_artifacts, StudioContext,
+        list_project_datasets, list_project_experiments, list_project_labels, list_studio_projects,
+        list_training_session_artifacts, StudioContext,
     },
     topics::{
         topic_status_handler, BridgeObserver, LivenessConfig, TopicLiveness, TopicStatusContext,

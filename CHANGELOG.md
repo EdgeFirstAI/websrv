@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `UploadMode::Extended` fields now use `#[serde(default)]` for backward compatibility with clients that don't send the new `annotation_set_name` field.
 - The experiment, training-session and artifact endpoints accept the decimal IDs returned by the list endpoints (e.g. `2872`). Previously they required the `p-`/`exp-`/`t-` prefixed hex form, which caused "Invalid project ID format" errors in the web UI.
 - Upload state messages now distinguish between "Restoring snapshot to new dataset..." and "Restoring snapshot to existing dataset..." modes to aid debugging.
+- `UploadMode::ExtendingExisting` now sends the selected `annotation_set_id` to the client as `RestoreDestination::ExistingDataset`. Previously it was discarded, so uploads always went to the client's default `"annotations"` set.
 - `GET /api/studio/datasets/{id}/annotation-sets` returns the numeric annotation set ID (e.g. `2872`), matching the dataset list. The prefixed form made the web UI reject existing-dataset uploads with "Invalid project, dataset, or annotation set ID".
 - Updated edgefirst-client to 2.23.0. Snapshot restore now takes a `SnapshotRestoreOptions` value, which is how the topic, FPS and preferred-topic options reach the client; 2.16.1 fixed the FPS at 1 and had no preferred-topic option.
 

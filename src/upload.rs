@@ -13,8 +13,8 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use edgefirst_client::{
-    Client, DatasetID, Progress, ProjectID, RestoreAnnotations, RestoreDestination, SnapshotID,
-    SnapshotRestoreOptions,
+    AnnotationSetID, Client, DatasetID, Progress, ProjectID, RestoreAnnotations,
+    RestoreDestination, SnapshotID, SnapshotRestoreOptions,
 };
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
@@ -1003,7 +1003,7 @@ pub async fn upload_worker(
         UploadMode::ExtendingExisting {
             project_id,
             dataset_id,
-            annotation_set_id: _,
+            annotation_set_id,
             annotation_source: _,
             custom_model_artifact_id: _,
             labels: _,
@@ -1029,7 +1029,7 @@ pub async fn upload_worker(
             let options = restore_options(
                 RestoreDestination::ExistingDataset {
                     dataset_id: DatasetID::from(*dataset_id),
-                    annotation_set_id: None,
+                    annotation_set_id: Some(AnnotationSetID::from(*annotation_set_id)),
                 },
                 &[], // No labels for existing dataset mode
                 topics,

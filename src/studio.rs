@@ -214,14 +214,13 @@ pub async fn list_dataset_annotation_sets<T: StudioContext>(
                         .await
                     {
                         Ok(annotation_sets) => {
-                            let annotation_set_infos: Vec<AnnotationSetInfo> =
-                                annotation_sets
-                                    .into_iter()
-                                    .map(|a| AnnotationSetInfo {
-                                        id: a.id().value().to_string(),
-                                        name: a.name().to_string(),
-                                    })
-                                    .collect();
+                            let annotation_set_infos: Vec<AnnotationSetInfo> = annotation_sets
+                                .into_iter()
+                                .map(|a| AnnotationSetInfo {
+                                    id: a.id().value().to_string(),
+                                    name: a.name().to_string(),
+                                })
+                                .collect();
                             (StatusCode::OK, Json(annotation_set_infos)).into_response()
                         }
                         Err(e) => {

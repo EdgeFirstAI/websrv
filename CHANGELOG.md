@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `POST /api/navigation/goal` sets the navigation planner's goal and `DELETE /api/navigation/goal` clears it. websrv publishes the goal as a CDR `geometry_msgs/PoseStamped` on the Zenoh key `planner/goal_pose`; a pose with an empty `frame_id` stands for no goal. `POST` takes `{"frame_id", "x", "y", "yaw"}` in metres and radians, answers `200` with the published pose, and rejects an invalid body with `400` and `{"error": "..."}`. `DELETE` answers `204`.
+- `GET /api/topics/status` samples the navigation topics from start-up: `costmap/costmap`, `costmap/obstacles`, `costmap/status`, `costmap/timing`, `planner/plan`, `planner/corridor`, `planner/status`, `planner/goal` and `planner/timing`.
+- edgefirst-schemas 4.2 dependency, which encodes the goal message.
+
 ## [4.4.1] - 2026-10-21
 
 ### Fixed

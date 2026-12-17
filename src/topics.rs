@@ -79,6 +79,15 @@ pub const BUILTIN_TOPICS: &[&str] = &[
     "imu",
     "gps",
     "tf_static",
+    "costmap/costmap",
+    "costmap/obstacles",
+    "costmap/status",
+    "costmap/timing",
+    "planner/plan",
+    "planner/corridor",
+    "planner/status",
+    "planner/goal",
+    "planner/timing",
 ];
 
 /// Characters that would let a client subscribe to wildcards or the admin space.
@@ -819,6 +828,31 @@ mod tests {
         assert!(!BUILTIN_TOPICS.contains(&"camera/frame"));
         assert!(!BUILTIN_TOPICS.contains(&"radar/cube"));
         assert!(BUILTIN_TOPICS.len() < MAX_SAMPLED_TOPICS);
+    }
+
+    #[test]
+    fn builtin_topics_include_the_navigation_keys() {
+        for key in [
+            "costmap/costmap",
+            "costmap/obstacles",
+            "costmap/status",
+            "costmap/timing",
+            "planner/plan",
+            "planner/corridor",
+            "planner/status",
+            "planner/goal",
+            "planner/timing",
+        ] {
+            assert!(BUILTIN_TOPICS.contains(&key), "{key} must be built in");
+        }
+    }
+
+    #[test]
+    fn builtin_topics_are_unique() {
+        let mut keys = BUILTIN_TOPICS.to_vec();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), BUILTIN_TOPICS.len());
     }
 
     #[test]

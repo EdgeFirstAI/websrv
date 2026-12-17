@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:8d4adc3f-6c56-4fe7-ae76-215e150b2c7d",
+  "serialNumber": "urn:uuid:a232367e-c235-4ae6-9208-f1788bea68c5",
   "version": 1,
   "metadata": {
     "tools": [
@@ -3924,6 +3924,41 @@
         },
         {
           "url": "https://github.com/EdgeFirstAI/client",
+          "type": "vcs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#edgefirst-schemas@4.2.0",
+      "author": "Au-Zone Technologies <support@au-zone.com>",
+      "name": "edgefirst-schemas",
+      "version": "4.2.0",
+      "description": "Message schemas for EdgeFirst Perception - ROS2 Common Interfaces, Foxglove, and custom types",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "f25f9387179c0f852184bc265b9d7f7abffa6aa82e19be71bc8f2f605e3b9c82"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/edgefirst-schemas@4.2.0",
+      "externalReferences": [
+        {
+          "url": "https://docs.rs/edgefirst-schemas/",
+          "type": "documentation"
+        },
+        {
+          "url": "https://doc.edgefirst.ai",
+          "type": "website"
+        },
+        {
+          "url": "https://github.com/EdgeFirstAI/schemas",
           "type": "vcs"
         }
       ]
@@ -17769,6 +17804,7 @@
         "registry+https://github.com/rust-lang/crates.io-index#chrono@0.4.45",
         "registry+https://github.com/rust-lang/crates.io-index#clap@4.6.7",
         "registry+https://github.com/rust-lang/crates.io-index#edgefirst-client@2.16.1",
+        "registry+https://github.com/rust-lang/crates.io-index#edgefirst-schemas@4.2.0",
         "registry+https://github.com/rust-lang/crates.io-index#env_logger@0.11.11",
         "registry+https://github.com/rust-lang/crates.io-index#fs2@0.4.3",
         "registry+https://github.com/rust-lang/crates.io-index#futures@0.3.34",
@@ -18719,6 +18755,13 @@
         "registry+https://github.com/rust-lang/crates.io-index#uuid@1.27.0",
         "registry+https://github.com/rust-lang/crates.io-index#walkdir@2.5.0",
         "registry+https://github.com/rust-lang/crates.io-index#zip@8.6.0"
+      ]
+    },
+    {
+      "ref": "registry+https://github.com/rust-lang/crates.io-index#edgefirst-schemas@4.2.0",
+      "dependsOn": [
+        "registry+https://github.com/rust-lang/crates.io-index#errno@0.3.14",
+        "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.190"
       ]
     },
     {

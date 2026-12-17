@@ -1349,6 +1349,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "edgefirst-schemas"
+version = "4.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f25f9387179c0f852184bc265b9d7f7abffa6aa82e19be71bc8f2f605e3b9c82"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "edgefirst-websrv"
 version = "4.4.1"
 dependencies = [
@@ -1361,6 +1371,7 @@ dependencies = [
  "chrono",
  "clap",
  "edgefirst-client",
+ "edgefirst-schemas",
  "env_logger",
  "fs2",
  "futures",

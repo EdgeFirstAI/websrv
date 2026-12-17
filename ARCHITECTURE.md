@@ -228,7 +228,7 @@ sequenceDiagram
 A Zenoh subscriber receives every sample on its key, and the services publish without shared memory, so a continuous subscription would copy each topic's full stream into websrv (up to 1.7 MB point clouds at 10 Hz for `lidar/points`). websrv therefore samples instead:
 
 - At start-up and then every 10 s (`REFRESH`), a background task declares one subscriber per sampled topic, all at once. Each callback only stores the arrival time in an atomic and wakes the task, which undeclares that subscriber at the first sample or when the 2 s `SAMPLE_WINDOW` ends. No subscriber stays declared between cycles, and cycles never overlap. A cycle counts as completed for `last_cycle_ms` only if at least one subscriber could be declared, or if there was nothing to sample. Declare failures are logged on the first occurrence and then at most once a minute, with an info message on recovery.
-- The sampled set starts with `BUILTIN_TOPICS`, the `/api/rt` keys the web UI uses: `camera/h264` and its `tl`/`tr`/`bl`/`br` tiles, `camera/info`, `model/output`, `model/info`, `lidar/points`, `lidar/clusters`, `radar/targets`, `radar/clusters`, `fusion/lidar`, `fusion/radar`, `imu`, `gps` and `tf_static`. `camera/frame` and `radar/cube` are left out but can be requested.
+- The sampled set starts with `BUILTIN_TOPICS`, the `/api/rt` keys the web UI uses: `camera/h264` and its `tl`/`tr`/`bl`/`br` tiles, `camera/info`, `model/output`, `model/info`, `lidar/points`, `lidar/clusters`, `radar/targets`, `radar/clusters`, `fusion/lidar`, `fusion/radar`, `imu`, `gps`, `tf_static`, and the navigation keys `costmap/costmap`, `costmap/obstacles`, `costmap/status`, `costmap/timing`, `planner/plan`, `planner/corridor`, `planner/status`, `planner/goal` and `planner/timing`. `camera/frame` and `radar/cube` are left out but can be requested.
 - A requested topic outside that list is added and sampled straight away, between cycles, if that sampling can finish before the next cycle is due; otherwise the next cycle covers it, so a full cycle is never delayed. It is dropped 60 s after its last request. Built-in topics never expire. At most 64 topics are sampled; a new request evicts the least recently requested topic.
 - While an `/api/rt/<topic>` WebSocket bridge is open for a sampled topic, every sample it forwards updates the topic's last-seen time with an atomic store, and the cycle skips that topic.
 
@@ -251,6 +251,37 @@ Response `200 application/json`:
 - `available` is `last_seen_ms != null && last_seen_ms <= 15000` (`AVAILABILITY_WINDOW` = `REFRESH` + `SAMPLE_WINDOW` + 3 s), so a topic stays available until it misses a full cycle.
 - `last_cycle_ms` is the milliseconds since the last completed cycle started, or `null` before the first completes. `refresh_ms` is the cycle period.
 - A newly requested topic reports `available: false, last_seen_ms: null` until it has been sampled.
+
+### Navigation Goal
+
+`POST /api/navigation/goal` sets the goal the navigation planner plans to, and `DELETE /api/navigation/goal` clears it. Both are served in system and user mode. websrv does not check the goal against the map or the sensors' view; the planner does.
+
+Both publish a CDR `geometry_msgs/PoseStamped` on the Zenoh key `planner/goal_pose` with the encoding `application/cdr;geometry_msgs/msg/PoseStamped`, through one publisher declared at start-up. The key is an application key like those of `/api/rt`: the session namespace puts the device hostname in front of it on the wire (`<hostname>/planner/goal_pose`). `header.stamp` is the device's system clock when the request is handled. Each message reaches the subscribers present when it is published and is not repeated.
+
+Request body of `POST`, `application/json`, with every field required:
+
+```json
+{ "frame_id": "base_footprint", "x": 2.5, "y": -1.0, "yaw": 0.0 }
+```
+
+- `frame_id` is the frame `x`, `y` and `yaw` are given in: 1 to 255 bytes with no control characters.
+- `x` and `y` are in metres, each within ±1000 (`MAX_GOAL_DISTANCE_M`).
+- `yaw` is the heading in radians, as a rotation about z. Any finite value is accepted.
+
+The published pose has `header.frame_id` = `frame_id`, position `(x, y, 0)` and orientation `(0, 0, sin(yaw/2), cos(yaw/2))`.
+
+Response `200 application/json`, the published pose, where `stamp` is its `header.stamp`:
+
+```json
+{ "frame_id": "base_footprint", "x": 2.5, "y": -1.0, "yaw": 0.0, "stamp": { "sec": 1797496031, "nanosec": 390581715 } }
+```
+
+Other responses to `POST`:
+
+- `400` with `{"error": "..."}` when the body is not JSON of that shape or a value is outside its limits. Nothing is published.
+- `500` with `{"error": "..."}` when the message could not be published.
+
+`DELETE` takes no body and publishes the message that stands for "no goal": a `PoseStamped` with an empty `header.frame_id`, a zero position and the identity orientation. It answers `204` with no body, or `500` with `{"error": "..."}` when the message could not be published.
 
 ## MCAP Management
 
@@ -1365,6 +1396,7 @@ Intended for development, testing, or single-user installations.
 | Get config | Read `/etc/default/{service}` | Return `WebUISettings` JSON |
 | Set config | Write `/etc/default/{service}` | Write `/etc/default/{service}` |
 | Topic availability | `GET /api/topics/status` | `GET /api/topics/status` |
+| Navigation goal | `POST` / `DELETE /api/navigation/goal` | `POST` / `DELETE /api/navigation/goal` |
 
 ### Systemd Socket Activation
 

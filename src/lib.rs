@@ -12,6 +12,7 @@ pub mod config;
 pub mod envfile;
 pub mod mcap;
 pub mod mcap_timeline;
+pub mod navigation;
 pub mod recording;
 pub mod services;
 pub mod shutdown;

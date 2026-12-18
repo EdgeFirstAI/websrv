@@ -211,13 +211,13 @@ fn default_true() -> bool {
     true
 }
 
-/// Returns true if permessage-deflate would cost more CPU than it saves on
-/// the topic: H.264 video and JPEG images are already compressed, and LiDAR
-/// point clouds (float coordinates, hundreds of KB per frame at 10 Hz) shrink
-/// by about 15% while deflating them on the device cannot keep up with the
-/// frame rate.
+/// Returns true if the topic is sent without permessage-deflate: H.264 video,
+/// JPEG images, and LiDAR and obstacle point clouds.
 fn is_incompressible_topic(topic: &str) -> bool {
-    topic.contains("h264") || topic.contains("jpeg") || topic.contains("lidar")
+    topic.contains("h264")
+        || topic.contains("jpeg")
+        || topic.contains("lidar")
+        || topic.contains("costmap/obstacles")
 }
 
 /// Maps `/api/rt/{*topic}` path remainder to a Zenoh application key.
@@ -475,6 +475,9 @@ mod tests {
         assert!(is_incompressible_topic("lidar/points"));
         assert!(is_incompressible_topic("lidar/clusters"));
         assert!(is_incompressible_topic("fusion/lidar"));
+        assert!(is_incompressible_topic("costmap/obstacles"));
+        assert!(is_incompressible_topic("costmap/obstacles/dynamic"));
+        assert!(!is_incompressible_topic("costmap/costmap"));
         assert!(!is_incompressible_topic("radar/targets"));
         assert!(!is_incompressible_topic("model/info"));
     }

@@ -83,6 +83,134 @@ fn is_unit_loaded(name: &str) -> bool {
 }
 
 // ============================================================================
+// Unit States
+// ============================================================================
+
+/// State of a systemd unit as `systemctl show` reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct UnitState {
+    load: String,
+    active: String,
+    unit_file: String,
+}
+
+/// Parses the output of `systemctl show` for several units into one state per
+/// unit, in the order reported.
+fn parse_unit_states(output: &str) -> Vec<UnitState> {
+    output
+        .split("\n\n")
+        .filter(|block| !block.trim().is_empty())
+        .map(|block| {
+            let mut state = UnitState::default();
+            for line in block.lines() {
+                match line.split_once('=') {
+                    Some(("LoadState", value)) => state.load = value.to_string(),
+                    Some(("ActiveState", value)) => state.active = value.to_string(),
+                    Some(("UnitFileState", value)) => state.unit_file = value.to_string(),
+                    _ => {}
+                }
+            }
+            state
+        })
+        .collect()
+}
+
+/// Returns true if `name` is matched by systemd to exactly one unit, in the
+/// position it is given.
+fn is_plain_unit_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | ':'))
+}
+
+/// Queries the states of `names` with one `systemctl` process.
+///
+/// Returns the states reported, or `None` if `systemctl` cannot be run.
+fn unit_states(names: &[String]) -> Option<Vec<UnitState>> {
+    let output = Command::new("systemctl")
+        .arg("show")
+        .arg("--property=LoadState,ActiveState,UnitFileState")
+        .arg("--")
+        .args(names)
+        .output()
+        .ok()?;
+    Some(parse_unit_states(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Queries the state of the one unit matched by `name`.
+///
+/// Returns the state of a unit that is not loaded if `name` does not match
+/// exactly one unit, or `None` if `systemctl` cannot be run.
+fn unit_state(name: &String) -> Option<UnitState> {
+    let mut states = unit_states(std::slice::from_ref(name))?;
+    Some(if states.len() == 1 {
+        states.remove(0)
+    } else {
+        UnitState::default()
+    })
+}
+
+/// Returns the status and enablement to report for a service from the state
+/// of the unit under its own name and under its alternate name.
+fn service_report(primary: &UnitState, alternate: &UnitState) -> (&'static str, &'static str) {
+    let unit = if primary.load != "loaded" && alternate.load == "loaded" {
+        alternate
+    } else {
+        primary
+    };
+    let status = if unit.active == "active" {
+        "running"
+    } else {
+        "not running"
+    };
+    let enabled = match unit.unit_file.as_str() {
+        "enabled" => "enabled",
+        "disabled" => "disabled",
+        _ => "unknown",
+    };
+    (status, enabled)
+}
+
+/// Returns the status and enablement of each of `services`, in order.
+fn service_reports(services: &[String]) -> Vec<(&'static str, &'static str)> {
+    const UNKNOWN: (&str, &str) = ("unknown", "unknown");
+    if services.is_empty() {
+        return Vec::new();
+    }
+    let names: Vec<String> = services
+        .iter()
+        .flat_map(|service| [service.clone(), alternate_name(service)])
+        .collect();
+    if names.iter().all(|name| is_plain_unit_name(name)) {
+        match unit_states(&names) {
+            None => return vec![UNKNOWN; services.len()],
+            Some(states) if states.len() == names.len() => {
+                return states
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[primary, alternate]| service_report(primary, alternate))
+                    .collect();
+            }
+            Some(_) => {}
+        }
+    }
+    names
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(
+            |[primary, alternate]| match (unit_state(primary), unit_state(alternate)) {
+                (Some(primary), Some(alternate)) => service_report(&primary, &alternate),
+                _ => UNKNOWN,
+            },
+        )
+        .collect()
+}
+
+// ============================================================================
 // Handlers
 // ============================================================================
 
@@ -95,53 +223,29 @@ pub async fn get_all_services(Json(params): Json<Value>) -> impl IntoResponse {
             .collect::<Vec<String>>(),
         None => Vec::new(),
     };
-    let mut service_statuses = Vec::new();
-
-    for service in services {
-        let decoded_service = percent_decode(service.as_bytes())
-            .decode_utf8_lossy()
-            .to_string();
-        let resolved = resolve_service_name(&decoded_service);
-
-        let status_output = Command::new("systemctl")
-            .arg("is-active")
-            .arg(&resolved)
-            .output();
-
-        let enabled_output = Command::new("systemctl")
-            .arg("is-enabled")
-            .arg(&resolved)
-            .output();
-
-        let status = match status_output {
-            Ok(output) => {
-                let status_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if status_str == "active" {
-                    "running".to_string()
-                } else {
-                    "not running".to_string()
-                }
-            }
-            Err(_) => "unknown".to_string(),
-        };
-
-        let enabled = match enabled_output {
-            Ok(output) => {
-                let enabled_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                match enabled_str.as_str() {
-                    "enabled" => "enabled".to_string(),
-                    "disabled" => "disabled".to_string(),
-                    _ => "unknown".to_string(),
-                }
-            }
-            Err(_) => "unknown".to_string(),
-        };
-        service_statuses.push(json!({
-            "service": decoded_service,
-            "status": status,
-            "enabled": enabled,
-        }));
-    }
+    let services: Vec<String> = services
+        .iter()
+        .map(|service| {
+            percent_decode(service.as_bytes())
+                .decode_utf8_lossy()
+                .to_string()
+        })
+        .collect();
+    let queried = services.clone();
+    let reports = tokio::task::spawn_blocking(move || service_reports(&queried))
+        .await
+        .unwrap_or_else(|_| vec![("unknown", "unknown"); services.len()]);
+    let service_statuses: Vec<Value> = services
+        .iter()
+        .zip(reports)
+        .map(|(service, (status, enabled))| {
+            json!({
+                "service": service,
+                "status": status,
+                "enabled": enabled,
+            })
+        })
+        .collect();
     Json(service_statuses).into_response()
 }
 
@@ -221,6 +325,86 @@ mod tests {
     fn test_alternate_name_strips_prefix() {
         assert_eq!(alternate_name("edgefirst-recorder"), "recorder");
         assert_eq!(alternate_name("edgefirst-camera"), "camera");
+    }
+
+    fn state(load: &str, active: &str, unit_file: &str) -> UnitState {
+        UnitState {
+            load: load.to_string(),
+            active: active.to_string(),
+            unit_file: unit_file.to_string(),
+        }
+    }
+
+    #[test]
+    fn unit_states_are_parsed_in_the_order_reported() {
+        let output = "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n\n\
+                      LoadState=not-found\nActiveState=inactive\nUnitFileState=\n\n\
+                      UnitFileState=disabled\nActiveState=inactive\nLoadState=loaded\n";
+
+        assert_eq!(
+            parse_unit_states(output),
+            [
+                state("loaded", "active", "enabled"),
+                state("not-found", "inactive", ""),
+                state("loaded", "inactive", "disabled"),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_output_parses_to_no_unit_states() {
+        assert_eq!(parse_unit_states(""), []);
+    }
+
+    #[test]
+    fn a_running_enabled_service_is_reported_from_its_own_name() {
+        let report = service_report(
+            &state("loaded", "active", "enabled"),
+            &state("not-found", "inactive", ""),
+        );
+
+        assert_eq!(report, ("running", "enabled"));
+    }
+
+    #[test]
+    fn a_service_missing_under_its_own_name_is_reported_from_its_alternate_name() {
+        let report = service_report(
+            &state("not-found", "inactive", ""),
+            &state("loaded", "active", "disabled"),
+        );
+
+        assert_eq!(report, ("running", "disabled"));
+    }
+
+    #[test]
+    fn a_service_missing_under_both_names_is_not_running_with_unknown_enablement() {
+        let report = service_report(
+            &state("not-found", "inactive", ""),
+            &state("not-found", "inactive", ""),
+        );
+
+        assert_eq!(report, ("not running", "unknown"));
+    }
+
+    #[test]
+    fn a_static_unit_has_unknown_enablement() {
+        let report = service_report(
+            &state("loaded", "failed", "static"),
+            &state("not-found", "inactive", ""),
+        );
+
+        assert_eq!(report, ("not running", "unknown"));
+    }
+
+    #[test]
+    fn only_plain_unit_names_are_queried_together() {
+        assert!(is_plain_unit_name("camera"));
+        assert!(is_plain_unit_name("edgefirst-camera"));
+        assert!(is_plain_unit_name("getty@tty1.service"));
+        assert!(!is_plain_unit_name("cam*"));
+        assert!(!is_plain_unit_name("a b"));
+        assert!(!is_plain_unit_name(""));
+        assert!(!is_plain_unit_name("-camera"));
     }
 
     #[test]

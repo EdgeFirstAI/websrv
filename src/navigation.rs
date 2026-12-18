@@ -196,18 +196,13 @@ pub fn encode_no_goal(stamp: Time) -> Result<Vec<u8>, CdrError> {
 
 /// Publisher of the navigation goal on [`GOAL_KEY`].
 pub struct GoalPublisher {
-    publisher: zenoh::pubsub::Publisher<'static>,
+    session: zenoh::Session,
 }
 
 impl GoalPublisher {
-    /// Declares the publisher on `session`.
-    pub async fn declare(session: &zenoh::Session) -> anyhow::Result<Self> {
-        let publisher = session
-            .declare_publisher(GOAL_KEY)
-            .encoding(Encoding::APPLICATION_CDR.with_schema(GOAL_SCHEMA))
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to declare the goal publisher: {e}"))?;
-        Ok(Self { publisher })
+    /// Creates a publisher that publishes through `session`.
+    pub fn new(session: zenoh::Session) -> Self {
+        Self { session }
     }
 
     /// Publishes `goal` stamped with the current time and returns the stamp.
@@ -226,8 +221,9 @@ impl GoalPublisher {
     }
 
     async fn publish(&self, cdr: Vec<u8>) -> anyhow::Result<()> {
-        self.publisher
-            .put(cdr)
+        self.session
+            .put(GOAL_KEY, cdr)
+            .encoding(Encoding::APPLICATION_CDR.with_schema(GOAL_SCHEMA))
             .await
             .map_err(|e| anyhow::anyhow!("failed to publish on {GOAL_KEY}: {e}"))
     }

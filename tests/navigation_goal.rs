@@ -39,7 +39,7 @@ struct Server {
     url: String,
     goals: Subscriber<FifoChannelHandler<Sample>>,
     wire_key: String,
-    _server_session: zenoh::Session,
+    server_session: zenoh::Session,
     _observer_session: zenoh::Session,
 }
 
@@ -120,9 +120,7 @@ async fn start_server() -> Server {
     }
 
     let ctx = Arc::new(TestContext {
-        goals: GoalPublisher::declare(&server_session)
-            .await
-            .expect("Failed to declare the goal publisher"),
+        goals: GoalPublisher::new(server_session.clone()),
     });
     let app = Router::new()
         .route(
@@ -142,7 +140,7 @@ async fn start_server() -> Server {
         url: format!("http://{addr}{GOAL_PATH}"),
         goals,
         wire_key,
-        _server_session: server_session,
+        server_session,
         _observer_session: observer_session,
     }
 }
@@ -353,4 +351,36 @@ async fn a_goal_replaces_a_cleared_goal_in_order() {
     .map(|sample| decode(sample).frame_id().to_string())
     .collect();
     assert_eq!(frames, ["odom", "", "odom"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_goal_is_published_after_the_session_has_reused_its_key_expression_ids() {
+    let server = start_server().await;
+    for _ in 0..=u32::from(u16::MAX) + 1 {
+        let key = server
+            .server_session
+            .declare_keyexpr("sampled/topic")
+            .await
+            .expect("Failed to declare the key expression");
+        server
+            .server_session
+            .undeclare(key)
+            .await
+            .expect("Failed to undeclare the key expression");
+    }
+
+    let response = reqwest::Client::new()
+        .post(&server.url)
+        .json(&serde_json::json!({ "frame_id": "base_footprint", "x": 2.0, "y": 0.5, "yaw": 0.0 }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(response.status(), 200);
+
+    let sample = next_goal(&server).await;
+    assert_eq!(sample.key_expr().as_str(), server.wire_key);
+    assert_eq!(sample.encoding().to_string(), ENCODING);
+    let published = decode(&sample);
+    let pose = published.pose();
+    assert_eq!((pose.position.x, pose.position.y), (2.0, 0.5));
 }

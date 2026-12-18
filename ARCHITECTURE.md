@@ -256,7 +256,7 @@ Response `200 application/json`:
 
 `POST /api/navigation/goal` sets the goal the navigation planner plans to, and `DELETE /api/navigation/goal` clears it. Both are served in system and user mode. websrv does not check the goal against the map or the sensors' view; the planner does.
 
-Both publish a CDR `geometry_msgs/PoseStamped` on the Zenoh key `planner/goal_pose` with the encoding `application/cdr;geometry_msgs/msg/PoseStamped`, through one publisher declared at start-up. The key is an application key like those of `/api/rt`: the session namespace puts the device hostname in front of it on the wire (`<hostname>/planner/goal_pose`). `header.stamp` is the device's system clock when the request is handled. Each message reaches the subscribers present when it is published and is not repeated.
+Both publish a CDR `geometry_msgs/PoseStamped` on the Zenoh key `planner/goal_pose` with the encoding `application/cdr;geometry_msgs/msg/PoseStamped`. The key is an application key like those of `/api/rt`: the session namespace puts the device hostname in front of it on the wire (`<hostname>/planner/goal_pose`). `header.stamp` is the device's system clock when the request is handled. Each message reaches the subscribers present when it is published and is not repeated.
 
 Request body of `POST`, `application/json`, with every field required:
 

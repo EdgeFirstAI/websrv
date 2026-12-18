@@ -431,7 +431,7 @@ async fn main() -> anyhow::Result<()> {
     ));
     let topic_sampler = topic_liveness.spawn(zenoh_session.clone(), shutdown_coordinator.token());
 
-    let goal_publisher = GoalPublisher::declare(&zenoh_session).await?;
+    let goal_publisher = GoalPublisher::new(zenoh_session.clone());
 
     // Build server context
     let ctx = Arc::new(ServerContext {

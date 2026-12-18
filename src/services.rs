@@ -125,6 +125,10 @@ fn is_plain_unit_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | ':'))
 }
 
+/// A query of the states of the units matched by some names: the states
+/// reported, or `None` if the query cannot be run.
+type UnitQuery<'a> = dyn Fn(&[String]) -> Option<Vec<UnitState>> + 'a;
+
 /// Queries the states of `names` with one `systemctl` process.
 ///
 /// Returns the states reported, or `None` if `systemctl` cannot be run.
@@ -139,12 +143,12 @@ fn unit_states(names: &[String]) -> Option<Vec<UnitState>> {
     Some(parse_unit_states(&String::from_utf8_lossy(&output.stdout)))
 }
 
-/// Queries the state of the one unit matched by `name`.
+/// Queries the state of the one unit matched by `name` with `query`.
 ///
 /// Returns the state of a unit that is not loaded if `name` does not match
-/// exactly one unit, or `None` if `systemctl` cannot be run.
-fn unit_state(name: &String) -> Option<UnitState> {
-    let mut states = unit_states(std::slice::from_ref(name))?;
+/// exactly one unit, or `None` if the query cannot be run.
+fn unit_state(name: &String, query: &UnitQuery<'_>) -> Option<UnitState> {
+    let mut states = query(std::slice::from_ref(name))?;
     Some(if states.len() == 1 {
         states.remove(0)
     } else {
@@ -173,30 +177,34 @@ fn service_report(primary: &UnitState, alternate: &UnitState) -> (&'static str, 
     (status, enabled)
 }
 
-/// Queries the state of each of `names`, in order, with one `systemctl`
-/// process when every name is plain.
+/// Queries the state of each of `names`, in order, with one call of `query`
+/// when every name is plain.
 ///
-/// Returns `None` if `systemctl` cannot be run.
-fn states_of(names: &[String]) -> Option<Vec<UnitState>> {
+/// Returns `None` if the query cannot be run.
+fn states_of(names: &[String], query: &UnitQuery<'_>) -> Option<Vec<UnitState>> {
     if names.is_empty() {
         return Some(Vec::new());
     }
     if names.iter().all(|name| is_plain_unit_name(name)) {
-        let states = unit_states(names)?;
+        let states = query(names)?;
         if states.len() == names.len() {
             return Some(states);
         }
     }
-    names.iter().map(unit_state).collect()
+    names.iter().map(|name| unit_state(name, query)).collect()
 }
 
-/// Returns the status and enablement of each of `services`, in order.
+/// Returns the status and enablement of each of `services`, in order, from
+/// the unit states `query` reports.
 ///
 /// The alternate name is queried only for a service with no unit loaded
 /// under its own name.
-fn service_reports(services: &[String]) -> Vec<(&'static str, &'static str)> {
+fn service_reports(
+    services: &[String],
+    query: &UnitQuery<'_>,
+) -> Vec<(&'static str, &'static str)> {
     let unknown = || vec![("unknown", "unknown"); services.len()];
-    let Some(primaries) = states_of(services) else {
+    let Some(primaries) = states_of(services, query) else {
         return unknown();
     };
     let alternate_names: Vec<String> = services
@@ -205,7 +213,7 @@ fn service_reports(services: &[String]) -> Vec<(&'static str, &'static str)> {
         .filter(|(_, primary)| primary.load != "loaded")
         .map(|(service, _)| alternate_name(service))
         .collect();
-    let Some(alternates) = states_of(&alternate_names) else {
+    let Some(alternates) = states_of(&alternate_names, query) else {
         return unknown();
     };
     let mut alternates = alternates.into_iter();
@@ -244,7 +252,7 @@ pub async fn get_all_services(Json(params): Json<Value>) -> impl IntoResponse {
         })
         .collect();
     let queried = services.clone();
-    let reports = tokio::task::spawn_blocking(move || service_reports(&queried))
+    let reports = tokio::task::spawn_blocking(move || service_reports(&queried, &unit_states))
         .await
         .unwrap_or_else(|_| vec![("unknown", "unknown"); services.len()]);
     let service_statuses: Vec<Value> = services
@@ -417,6 +425,156 @@ mod tests {
         assert!(!is_plain_unit_name("a b"));
         assert!(!is_plain_unit_name(""));
         assert!(!is_plain_unit_name("-camera"));
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// A query that records the names of each call and answers each name from
+    /// `units`, or with a unit that is not found.
+    fn recorded<'a>(
+        calls: &'a std::cell::RefCell<Vec<Vec<String>>>,
+        units: &'a [(&'a str, UnitState)],
+    ) -> impl Fn(&[String]) -> Option<Vec<UnitState>> + 'a {
+        move |queried| {
+            calls.borrow_mut().push(queried.to_vec());
+            Some(
+                queried
+                    .iter()
+                    .map(|name| {
+                        units
+                            .iter()
+                            .find(|(unit, _)| unit == name)
+                            .map_or_else(|| state("not-found", "inactive", ""), |(_, s)| s.clone())
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    #[test]
+    fn the_alternate_name_is_queried_only_for_services_with_no_unit() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let units = [
+            ("camera", state("loaded", "active", "enabled")),
+            (
+                "edgefirst-recorder",
+                state("loaded", "inactive", "disabled"),
+            ),
+        ];
+
+        let reports = service_reports(&names(&["camera", "recorder"]), &recorded(&calls, &units));
+
+        assert_eq!(
+            reports,
+            [("running", "enabled"), ("not running", "disabled")]
+        );
+        assert_eq!(
+            calls.into_inner(),
+            [
+                names(&["camera", "recorder"]),
+                names(&["edgefirst-recorder"])
+            ]
+        );
+    }
+
+    #[test]
+    fn services_that_all_have_units_are_queried_once() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let units = [
+            ("camera", state("loaded", "active", "enabled")),
+            ("model", state("loaded", "failed", "enabled")),
+        ];
+
+        let reports = service_reports(&names(&["camera", "model"]), &recorded(&calls, &units));
+
+        assert_eq!(
+            reports,
+            [("running", "enabled"), ("not running", "enabled")]
+        );
+        assert_eq!(calls.into_inner(), [names(&["camera", "model"])]);
+    }
+
+    #[test]
+    fn names_are_queried_one_at_a_time_when_one_is_not_plain() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let units = [
+            ("camera", state("loaded", "active", "enabled")),
+            ("cam*", state("loaded", "active", "enabled")),
+        ];
+
+        let reports = service_reports(&names(&["camera", "cam*"]), &recorded(&calls, &units));
+
+        assert_eq!(reports, [("running", "enabled"), ("running", "enabled")]);
+        assert_eq!(calls.into_inner(), [names(&["camera"]), names(&["cam*"])]);
+    }
+
+    #[test]
+    fn names_are_queried_one_at_a_time_when_the_states_do_not_match_the_names() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let query = |queried: &[String]| {
+            calls.borrow_mut().push(queried.to_vec());
+            Some(if queried.len() == 1 {
+                vec![state("loaded", "active", "enabled")]
+            } else {
+                Vec::new()
+            })
+        };
+
+        let reports = service_reports(&names(&["camera", "model"]), &query);
+
+        assert_eq!(reports, [("running", "enabled"), ("running", "enabled")]);
+        assert_eq!(
+            calls.into_inner(),
+            [
+                names(&["camera", "model"]),
+                names(&["camera"]),
+                names(&["model"])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_matching_several_units_is_reported_as_having_no_unit() {
+        let query = |queried: &[String]| {
+            Some(vec![
+                state("loaded", "active", "enabled");
+                2 * queried.len()
+            ])
+        };
+
+        let reports = service_reports(&names(&["cam*"]), &query);
+
+        assert_eq!(reports, [("not running", "unknown")]);
+    }
+
+    #[test]
+    fn every_service_is_unknown_when_the_query_cannot_be_run() {
+        let reports = service_reports(&names(&["camera", "model"]), &|_: &[String]| None);
+
+        assert_eq!(reports, [("unknown", "unknown"), ("unknown", "unknown")]);
+    }
+
+    #[test]
+    fn no_services_are_reported_without_a_query() {
+        let calls = std::cell::RefCell::new(Vec::new());
+
+        let reports = service_reports(&[], &recorded(&calls, &[]));
+
+        assert!(reports.is_empty());
+        assert!(calls.into_inner().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_naming_no_services_answers_an_empty_list() {
+        let response = get_all_services(Json(json!({}))).await.into_response();
+
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"[]");
     }
 
     #[test]

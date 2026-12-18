@@ -173,40 +173,52 @@ fn service_report(primary: &UnitState, alternate: &UnitState) -> (&'static str, 
     (status, enabled)
 }
 
-/// Returns the status and enablement of each of `services`, in order.
-fn service_reports(services: &[String]) -> Vec<(&'static str, &'static str)> {
-    const UNKNOWN: (&str, &str) = ("unknown", "unknown");
-    if services.is_empty() {
-        return Vec::new();
+/// Queries the state of each of `names`, in order, with one `systemctl`
+/// process when every name is plain.
+///
+/// Returns `None` if `systemctl` cannot be run.
+fn states_of(names: &[String]) -> Option<Vec<UnitState>> {
+    if names.is_empty() {
+        return Some(Vec::new());
     }
-    let names: Vec<String> = services
-        .iter()
-        .flat_map(|service| [service.clone(), alternate_name(service)])
-        .collect();
     if names.iter().all(|name| is_plain_unit_name(name)) {
-        match unit_states(&names) {
-            None => return vec![UNKNOWN; services.len()],
-            Some(states) if states.len() == names.len() => {
-                return states
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|[primary, alternate]| service_report(primary, alternate))
-                    .collect();
-            }
-            Some(_) => {}
+        let states = unit_states(names)?;
+        if states.len() == names.len() {
+            return Some(states);
         }
     }
-    names
-        .as_chunks::<2>()
-        .0
+    names.iter().map(unit_state).collect()
+}
+
+/// Returns the status and enablement of each of `services`, in order.
+///
+/// The alternate name is queried only for a service with no unit loaded
+/// under its own name.
+fn service_reports(services: &[String]) -> Vec<(&'static str, &'static str)> {
+    let unknown = || vec![("unknown", "unknown"); services.len()];
+    let Some(primaries) = states_of(services) else {
+        return unknown();
+    };
+    let alternate_names: Vec<String> = services
         .iter()
-        .map(
-            |[primary, alternate]| match (unit_state(primary), unit_state(alternate)) {
-                (Some(primary), Some(alternate)) => service_report(&primary, &alternate),
-                _ => UNKNOWN,
-            },
-        )
+        .zip(&primaries)
+        .filter(|(_, primary)| primary.load != "loaded")
+        .map(|(service, _)| alternate_name(service))
+        .collect();
+    let Some(alternates) = states_of(&alternate_names) else {
+        return unknown();
+    };
+    let mut alternates = alternates.into_iter();
+    primaries
+        .iter()
+        .map(|primary| {
+            let alternate = if primary.load == "loaded" {
+                UnitState::default()
+            } else {
+                alternates.next().unwrap_or_default()
+            };
+            service_report(primary, &alternate)
+        })
         .collect()
 }
 

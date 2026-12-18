@@ -131,4 +131,6 @@ Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for detai
 
 ## Security
 
+The web server has no authentication on any route. Anyone who can reach it can change service settings, start and stop services and recordings, and set or clear the navigation planner's goal. Keep a unit on a closed private network.
+
 For security vulnerabilities, see [SECURITY.md](SECURITY.md).

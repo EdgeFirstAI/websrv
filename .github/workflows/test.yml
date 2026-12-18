@@ -82,6 +82,9 @@ jobs:
   test:
     name: Test and Coverage (${{ matrix.platform.name }})
     runs-on: ${{ matrix.platform.runner }}
+    env:
+      # Builds the profiling profile without link-time optimization.
+      CARGO_PROFILE_PROFILING_LTO: "off"
     permissions:
       contents: read
       checks: write
@@ -132,8 +135,7 @@ jobs:
 
       - name: Run unit tests with coverage
         run: |
-          # Run tests with LCOV coverage output using profiling profile
-          # Note: This is a binary-only crate, so coverage will be limited
+          # Run the unit and integration tests with LCOV coverage output using profiling profile
           cargo llvm-cov nextest --workspace --lcov --output-path coverage.lcov \
             --profile profiling --cargo-profile profiling --no-fail-fast || true
 

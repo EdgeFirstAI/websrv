@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `POST /api/navigation/goal` sets the navigation planner's goal and `DELETE /api/navigation/goal` clears it. websrv publishes the goal as a CDR `geometry_msgs/PoseStamped` on the Zenoh key `planner/goal_pose`; a pose with an empty `frame_id` stands for no goal. `POST` takes `{"frame_id", "x", "y", "yaw"}` in metres and radians, answers `200` with the published pose, and rejects an invalid body with `400` and `{"error": "..."}`. `DELETE` answers `204`.
+- `GET /api/topics/status` samples the navigation topics from start-up: `costmap/costmap`, `costmap/obstacles`, `costmap/status`, `costmap/timing`, `planner/plan`, `planner/corridor`, `planner/status`, `planner/goal` and `planner/timing`.
+- edgefirst-schemas 4.2 dependency, which encodes the goal message.
+
+### Changed
+
+- `POST /api/services/status` reads the state of every requested service from one `systemctl show` process, and asks about a service's alternate name (with or without the `edgefirst-` prefix) only when its own name has no unit. It used to start three or four `systemctl` processes per service; a request for ten services now takes about 0.2 s on the device instead of 1.2 s. The reported states are unchanged for service names; a name with a wildcard that matches an enabled unit now reports `enabled` instead of `unknown`.
+- Obstacle point cloud topics (`costmap/obstacles`, `costmap/obstacles/dynamic`, any topic whose name contains `costmap/obstacles`) are served without permessage-deflate, like LiDAR point clouds. Deflate shrank an obstacle cloud by about a third and was most of the compression time spent on a Navigation page's streams.
+
+### Security
+
+- websrv has no authentication on any route, including the navigation goal route added here: anyone who can reach it can change service settings, start and stop services and recordings, and set or clear the planner's goal. Keep a unit on a closed private network. Authentication is tracked in EDGEAI-3229.
+
 ## [4.4.1] - 2026-10-21
 
 ### Fixed

@@ -29,6 +29,7 @@ use edgefirst_websrv::{
     auth::{auth_login, auth_logout, auth_status, AuthContext},
     config::{get_config, init_config_dir, read_storage_directory, set_config},
     mcap::{list_mcap_files, mcap_downloader, McapContext},
+    navigation::{clear_goal_handler, set_goal_handler, GoalPublisher, NavigationContext},
     recording::{
         check_recorder_status, check_replay_status, delete as recording_delete,
         get_current_recording, isolate_system, start, start_replay, stop, stop_replay,
@@ -66,6 +67,7 @@ pub struct ServerContext {
     pub shutdown_coordinator: ShutdownCoordinator,
     pub process: Mutex<Option<std::process::Child>>,
     pub topic_liveness: Arc<TopicLiveness>,
+    pub goal_publisher: GoalPublisher,
 }
 
 impl AuthContext for ServerContext {
@@ -137,6 +139,12 @@ impl WebSocketContext for ServerContext {
 impl TopicStatusContext for ServerContext {
     fn topic_liveness(&self) -> &Arc<TopicLiveness> {
         &self.topic_liveness
+    }
+}
+
+impl NavigationContext for ServerContext {
+    fn goal_publisher(&self) -> &GoalPublisher {
+        &self.goal_publisher
     }
 }
 
@@ -292,6 +300,11 @@ fn common_routes(ctx: Arc<ServerContext>) -> Router {
             "/api/topics/status",
             get(topic_status_handler::<ServerContext>),
         )
+        // Navigation: set and clear the planner's goal
+        .route(
+            "/api/navigation/goal",
+            post(set_goal_handler::<ServerContext>).delete(clear_goal_handler::<ServerContext>),
+        )
         .with_state(ctx)
 }
 
@@ -418,6 +431,8 @@ async fn main() -> anyhow::Result<()> {
     ));
     let topic_sampler = topic_liveness.spawn(zenoh_session.clone(), shutdown_coordinator.token());
 
+    let goal_publisher = GoalPublisher::new(zenoh_session.clone());
+
     // Build server context
     let ctx = Arc::new(ServerContext {
         args: args.clone(),
@@ -428,6 +443,7 @@ async fn main() -> anyhow::Result<()> {
         shutdown_coordinator: shutdown_coordinator.clone(),
         process: Mutex::new(None),
         topic_liveness,
+        goal_publisher,
     });
 
     // Build TLS config from PEM bytes.

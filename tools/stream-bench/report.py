@@ -166,12 +166,25 @@ def scans_row(results):
 def latency_rows(results):
     rows = []
     for name, statistic, limit in (("median", "median", 50), ("95th percentile", "p95", 100)):
-        value = median_of(results, lambda r: latency(r, "received_to_decoded", statistic))
-        doubt = median_of(results, lambda r: worst(r, lambda s: s.get("clock_uncertainty_ms")))
-        verdict = judge(value, limit)
-        if verdict != NOT_MEASURED and abs(value - limit) <= doubt:
+
+        def at_end(sign, statistic=statistic):
+            """Returns the median of the latencies with their uncertainty
+            added `sign` times."""
+
+            def read(result):
+                value = latency(result, "received_to_decoded", statistic)
+                doubt = worst(result, lambda scans: scans.get("clock_uncertainty_ms"))
+                return None if value is None else value + sign * doubt
+
+            return median_of(results, read)
+
+        low, value, high = at_end(-1), at_end(0), at_end(1)
+        verdict = judge(high, limit)
+        if verdict == MISSED and low <= limit:
             verdict = UNDECIDED
-        measured = "-" if value is None else f"{value:.1f} ± {doubt:.1f} ms"
+        measured = (
+            "-" if value is None else f"{value:.1f} ± {max(high - value, value - low):.1f} ms"
+        )
         rows.append(
             (f"Scan received by websrv to decoded, {name}", f"{limit} ms", measured, verdict)
         )
@@ -180,11 +193,13 @@ def latency_rows(results):
 
 def with_viewers(results, count, groups, any_format=False):
     """Returns the results in `groups` that differ from `results` only in
-    having `count` viewers, or an empty list. For no viewer, only the source
-    and the model must be the same. With `any_format`, the form of the point
-    clouds may differ."""
+    having `count` viewers, or an empty list. For no viewer, only the source,
+    the model and the length must be the same. With `any_format`, the form of
+    the point clouds may differ."""
     config = results[0]["config"]
-    names = ("source", "model", "page", "network", "browser") if count else ("source", "model")
+    names = ("source", "model", "duration_s")
+    if count:
+        names += ("page", "network", "browser")
     for candidate in groups.values():
         other = candidate[0]["config"]
         same = all(other[name] == config[name] for name in names)

@@ -117,14 +117,15 @@ def queue_depths(received, done):
     ]
 
 
-def scans_behind(timed, period=None, late=0, every_period=True):
+def scans_behind(timed, period=None, late=0, every_period=True, ended=None):
     """Returns, for each scan, how many scans before it the page had neither
     decoded nor passed over when websrv received it.
 
     `timed` holds the scans that arrived, as `_timed_scans` returns them.
     `late` moves the decoding times by that many times their uncertainty. With
     `every_period`, a period of the sensor without a scan counts as a scan that
-    websrv received and the page did not decode.
+    websrv received and the page did not decode. So does each period between the
+    last scan and `ended`, in milliseconds of the device's clock.
     """
     received, decoded = [], []
     numbers, _ = number_slots(
@@ -140,6 +141,11 @@ def scans_behind(timed, period=None, late=0, every_period=True):
         received.append(item["received"])
         done = item["decoded"]
         decoded.append(math.inf if done is None else done + late * item["uncertainty"])
+    if every_period and period and ended is not None:
+        last = timed[-1]["received"]
+        for step in range(1, math.floor((ended - last) / period) + 1):
+            received.append(last + step * period)
+            decoded.append(math.inf)
     passed = list(itertools.accumulate(reversed(decoded), min))[::-1]
     return queue_depths(received, passed)
 
@@ -247,7 +253,8 @@ def summarize_scans(report, offsets, ended_ms, period=None):
     if not offsets:
         return summary
 
-    timed = _timed_scans(scans, ClockOffset(offsets))
+    clock = ClockOffset(offsets)
+    timed = _timed_scans(scans, clock)
     summary["timed"] = len(timed)
     if not timed:
         return summary
@@ -268,10 +275,12 @@ def summarize_scans(report, offsets, ended_ms, period=None):
     )
     received = [item["received"] for item in timed]
     summary["websrv_queue"] = spread(queue_depths(received, [item["written"] for item in timed]))
-    summary["scans_behind"] = spread(scans_behind(timed, period))
+    ended = ended_ms + clock.at(ended_ms)
+    latest = ended + clock.uncertainty_at(ended_ms)
+    summary["scans_behind"] = spread(scans_behind(timed, period, ended=ended))
     summary["scans_behind_range"] = [
         max(scans_behind(timed, period, late=-1, every_period=False)),
-        max(scans_behind(timed, period, late=1)),
+        max(scans_behind(timed, period, late=1, ended=latest)),
     ]
     summary["unconfirmed_range"] = [max(scans_unconfirmed(timed, late)) for late in (-1, 1)]
     return summary
@@ -316,11 +325,13 @@ def summarize_page(report, offsets, ended_ms, period=None):
     }
 
 
-def stamp_rate(messages):
+def stamp_rate(messages, started_ms=None, ended_ms=None):
     """Returns the messages per second according to their stamps, or None.
 
     Messages are in order of arrival. A repeated stamp is not a new message,
-    and a step in the stamps is left out.
+    and a step in the stamps is left out. With `started_ms` and `ended_ms`, more
+    than two periods without a message after the start or before the end count
+    as time in which messages were missing.
     """
     stamped = [m for m in messages if m["sec"] is not None]
     pairs = [
@@ -331,19 +342,27 @@ def stamp_rate(messages):
         return None
     period = statistics.median(gap for gap, _ in pairs)
     gaps = [gap for gap, received in pairs if not _is_step(gap, received, period)]
-    return 1000 * len(gaps) / sum(gaps) if gaps else None
+    if not gaps:
+        return None
+    silent = 0
+    if started_ms is not None and ended_ms is not None:
+        for quiet in (stamped[0]["atMs"] - started_ms, ended_ms - stamped[-1]["atMs"]):
+            silent += max(0, math.floor(quiet / period) - 2) * period
+    return 1000 * len(gaps) / (sum(gaps) + silent)
 
 
-def summarize_topic(messages, window_s):
-    """Summarizes the messages of one topic connection.
+def summarize_topic(messages, started_ms, ended_ms):
+    """Summarizes the messages that one topic connection received between
+    `started_ms` and `ended_ms`, in the clock of their `atMs`.
 
     A message is `{"atMs", "bytes", "sec", "nanosec"}`, with None for a stamp
     that could not be read. `hz` comes from the stamps, `messages_per_s` from
     the number received.
     """
+    window_s = (ended_ms - started_ms) / 1000
     return {
         "messages": len(messages),
-        "hz": stamp_rate(messages),
+        "hz": stamp_rate(messages, started_ms, ended_ms),
         "messages_per_s": len(messages) / window_s,
         "mbit_s": sum(m["bytes"] for m in messages) * 8 / 1e6 / window_s,
     }

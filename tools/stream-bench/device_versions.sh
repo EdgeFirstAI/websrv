@@ -33,13 +33,14 @@ END
 
 # Writes the description of the service $1.
 service() {
+    installed=
     for unit in "edgefirst-$1" "$1"; do
         read_unit "$unit"
-        [ "$load" = loaded ] && [ "$pid" != 0 ] && break
+        [ "$load" = loaded ] || continue
+        installed=${installed:-$unit}
+        [ "$pid" != 0 ] && installed=$unit && break
     done
-    if [ "$load" != loaded ]; then
-        read_unit "edgefirst-$1"
-    fi
+    read_unit "${installed:-edgefirst-$1}"
     if [ "$load" != loaded ]; then
         echo "not installed"
         return

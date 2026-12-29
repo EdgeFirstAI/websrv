@@ -163,6 +163,14 @@ class ScansTest(unittest.TestCase):
         self.assertEqual(summary["scans_behind"]["max"], 7)
         self.assertEqual(summary["scans_behind_range"], [0, 7])
 
+    def test_scans_behind_counts_a_silence_at_the_end(self):
+        scans = [make_scan(START_MS + i * 100, 0) for i in range(20)]
+        steady = self.summarize(scans, window_ms=2000)
+        self.assertEqual(steady["scans_behind_range"], [0, 0])
+        stalled = self.summarize(scans, window_ms=5000)
+        self.assertEqual(stalled["scans_behind_range"], [0, 29])
+        self.assertEqual(stalled["scans_behind"]["max"], 29)
+
     def test_scans_behind_has_the_range_of_the_clock_offset(self):
         scans = [make_scan(START_MS + i * 100, 0, arrived=100, decoded=130) for i in range(20)]
         report = make_report(scans, 0)
@@ -270,7 +278,7 @@ class TopicTest(unittest.TestCase):
 
     def test_rate_comes_from_the_stamps(self):
         messages = [self.message(START_MS + i * 50, i * 50 + (i % 2) * 30) for i in range(40)]
-        summary = analysis.summarize_topic(messages, 2)
+        summary = analysis.summarize_topic(messages, 0, 2000)
         self.assertAlmostEqual(summary["hz"], 20)
         self.assertEqual(summary["messages_per_s"], 20)
         self.assertAlmostEqual(summary["mbit_s"], 0.02)
@@ -278,6 +286,13 @@ class TopicTest(unittest.TestCase):
     def test_a_dropout_lowers_the_rate(self):
         messages = [self.message(START_MS + i * 100) for i in range(101) if not 40 < i < 60]
         self.assertAlmostEqual(analysis.stamp_rate(messages), 8.1)
+
+    def test_silence_at_the_ends_lowers_the_rate(self):
+        messages = [self.message(START_MS + i * 100, i * 100) for i in range(101)]
+        for window, expected in (((0, 10_000), 10), ((-250, 10_250), 10), ((0, 120_000), 0.835)):
+            rate = analysis.summarize_topic(messages, *window)["hz"]
+            self.assertAlmostEqual(rate, expected, places=2)
+        self.assertLess(analysis.summarize_topic(messages, -10_000, 10_000)["hz"], 5.1)
 
     def test_repeats_and_steps_do_not_change_the_rate(self):
         messages = [
@@ -289,4 +304,4 @@ class TopicTest(unittest.TestCase):
 
     def test_messages_without_stamps_have_no_rate(self):
         message = {"atMs": 0, "bytes": 1, "sec": None, "nanosec": None}
-        self.assertIsNone(analysis.summarize_topic([message, message], 1)["hz"])
+        self.assertIsNone(analysis.summarize_topic([message, message], 0, 1000)["hz"])

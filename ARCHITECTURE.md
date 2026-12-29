@@ -289,6 +289,8 @@ Other responses to `POST`:
 
 Each request publishes one message on an application key, which the session namespace prefixes with the device hostname on the wire like the goal's. A message reaches the subscribers present when it is published and is not repeated, so a controller started afterwards has not received it.
 
+The messages of these routes are published one at a time, in the order their requests reached websrv. A message whose publication is held up holds up those behind it, and is still published after its client stops waiting for the answer, so a stop held after a release is published after that release. A request whose connection is closed before its turn publishes nothing.
+
 | Request | Zenoh key | Encoding | Payload |
 |---------|-----------|----------|---------|
 | `POST /api/navigation/mode` | `controller/mode` | `application/cdr;std_msgs/msg/UInt8` | `00 01 00 00`, then `03` for preview or `02` for drive |

@@ -156,7 +156,7 @@ python tools/stream-bench/stream_bench.py topics --url https://DEVICE --duration
 python tools/stream-bench/stream_bench.py report results/2026-12-29 > results/2026-12-29/tables.md
 ```
 
-To compare websrv's CPU with an earlier day, name its results too: `report results/NEW --baseline results/OLD`. Without a baseline, that target is `not measured`.
+To compare websrv's CPU with an earlier day, name its results too: `report results/NEW --baseline results/OLD`. Without a baseline, that target is `not measured`. The report refuses result files whose `version` is not the tool's own, so make the runs you compare with the same version of the tool.
 
 Copy [REPORT-TEMPLATE.md](REPORT-TEMPLATE.md), fill in its first section, and paste the tables in. Keep the result files with the report: they hold every scan and can be read again.
 

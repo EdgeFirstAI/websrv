@@ -161,3 +161,27 @@ async fn websocket_upgrades_from_a_page_of_the_server_and_from_other_clients_rea
     }
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_of_the_same_host_with_another_scheme_is_refused() {
+    let (base, calls) = start_server().await;
+    let other_scheme = base.replacen("http://", "https://", 1);
+    let client = reqwest::Client::new();
+    let write = client
+        .post(format!("{base}/api/thing"))
+        .header("origin", &other_scheme)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(write.status(), 403);
+    let upgrade = client
+        .get(format!("{base}/api/thing"))
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("origin", &other_scheme)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upgrade.status(), 403);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}

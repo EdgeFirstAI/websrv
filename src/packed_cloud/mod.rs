@@ -41,6 +41,8 @@ const FIXED_HEADER: usize = 26;
 const FLOAT32: u8 = 7;
 /// Size in bytes of each `PointField` datatype, by its code.
 const DATATYPE_SIZES: [usize; 9] = [0, 1, 1, 2, 2, 4, 4, 4, 8];
+/// The most fields other than `x`, `y` and `z`.
+const MAX_OTHER_FIELDS: usize = u8::MAX as usize;
 const FINEST_STEP_UM: u32 = 2000;
 /// The most steps a coordinate can be from zero.
 const MAX_STEPS: i32 = i16::MAX as i32;
@@ -51,7 +53,8 @@ const INVALID: i16 = i16::MIN;
 /// has them.
 ///
 /// Returns `None` for a message that isn't a valid cloud or that the packed
-/// form can't hold.
+/// form can't hold, and if there is no memory for the result. The body of the
+/// result is at most the size of the cloud's data and 6 bytes for each point.
 pub fn pack(cdr: &[u8]) -> Option<Vec<u8>> {
     #[cfg(target_arch = "aarch64")]
     return pack_with(cdr, neon::write_body);
@@ -82,12 +85,16 @@ fn pack_with(
     write_body: impl Fn(&Points, &mut [u8]) -> Option<u32>,
 ) -> Option<Vec<u8>> {
     let cloud = PointCloud2::from_cdr(cdr).ok()?;
+    if cloud.fields_len() as usize > 3 + MAX_OTHER_FIELDS {
+        return None;
+    }
     let fields = cloud.fields();
     let points = Points::of(&cloud, &fields)?;
     let mut message = header(&cloud, &fields, points.count)?;
     let body = message.len();
-    let planes = 6 + points.planes.len();
-    message.resize(body + points.count.checked_mul(planes)?, 0);
+    let length = points.count.checked_mul(6 + points.planes.len())?;
+    message.try_reserve_exact(length).ok()?;
+    message.resize(body.checked_add(length)?, 0);
     let step_um = write_body(&points, &mut message[body..])?;
     message[20..24].copy_from_slice(&step_um.to_le_bytes());
     Some(message)
@@ -106,13 +113,13 @@ fn header(
     let frame = cloud.frame_id().as_bytes();
     let others = || fields.iter().filter(|field| !is_axis(field));
     let entries: usize = others().map(|field| 3 + field.name.len()).sum();
-    let length = FIXED_HEADER + frame.len() + 1 + entries;
+    let length = u16::try_from(FIXED_HEADER + frame.len() + 1 + entries).ok()?;
 
     let stamp = cloud.stamp();
-    let mut header = Vec::with_capacity(length);
+    let mut header = Vec::with_capacity(length.into());
     header.extend(MAGIC);
     header.extend([VERSION, BODY_PLAIN]);
-    header.extend(u16::try_from(length).ok()?.to_le_bytes());
+    header.extend(length.to_le_bytes());
     header.extend(stamp.sec.to_le_bytes());
     header.extend(stamp.nanosec.to_le_bytes());
     header.extend(u32::try_from(point_count).ok()?.to_le_bytes());
@@ -142,12 +149,14 @@ struct Points<'a> {
     big_endian: bool,
     /// Offsets of `x`, `y` and `z` in a point.
     axes: [usize; 3],
-    /// Offset in a point of the byte each plane after the positions holds.
+    /// Offset in a point of the byte each plane after the positions holds. There
+    /// are at most `point_step`.
     planes: Vec<usize>,
 }
 
 impl<'a> Points<'a> {
-    /// Returns `None` if the cloud contradicts itself or has no usable position.
+    /// Returns `None` if the cloud contradicts itself, has no usable position,
+    /// or has other fields that together are larger than a point.
     fn of(cloud: &'a PointCloud2<&[u8]>, fields: &[PointFieldView]) -> Option<Self> {
         let width = cloud.width() as usize;
         let height = cloud.height() as usize;
@@ -172,6 +181,10 @@ impl<'a> Points<'a> {
             if is_axis(field) {
                 continue;
             }
+            if planes.len() + size * count > point_step {
+                return None;
+            }
+            planes.try_reserve(size * count).ok()?;
             for element in 0..count {
                 let value = offset + element * size;
                 planes.extend(

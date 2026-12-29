@@ -325,18 +325,60 @@ fn a_cloud_the_format_cannot_hold_is_not_packed() {
         changed(&|c| c.fields.push(extra(&"n".repeat(256), 1))).is_none(),
         "256 bytes"
     );
-    let many = |n| move |c: &mut Cloud| c.fields.extend((0..n).map(|_| extra("a", 1)));
-    assert!(changed(&many(255)).is_some(), "255 fields");
-    assert!(changed(&many(256)).is_none(), "256 fields");
-    let long = |c: &mut Cloud| {
-        c.fields
-            .extend((0..255).map(|_| extra(&"n".repeat(255), 1)))
+    let many = |n, name: &str| {
+        changed(&|c| {
+            c.fields.extend((0..n).map(|_| extra(name, 1)));
+            c.point_step = 300;
+            c.row_step = 1200;
+            c.data = vec![0; 1200];
+        })
     };
-    assert!(changed(&long).is_none(), "header over 65535 bytes");
+    assert!(many(255, "a").is_some(), "255 fields");
+    assert!(many(256, "a").is_none(), "256 fields");
+    assert!(many(50_000, "a").is_none(), "50000 fields");
+    assert!(many(200, &"n".repeat(255)).is_some(), "header of 51 kB");
+    assert!(
+        many(255, &"n".repeat(255)).is_none(),
+        "header over 65535 bytes"
+    );
     assert!(
         changed(&|c| c.frame = "f".repeat(65_536)).is_none(),
         "frame name"
     );
+}
+
+#[test]
+fn fields_may_overlap_up_to_the_size_of_a_point() {
+    let packed = |counts: &[u32]| {
+        let mut cloud = Cloud::of(&[[1.0, 2.0, 3.0]; 4]);
+        for count in counts {
+            cloud.fields.push(("a".to_string(), 0, 2, *count));
+        }
+        let cdr = cloud.cdr();
+        assert_eq!(pack(&cdr), pack_scalar(&cdr));
+        pack(&cdr)
+    };
+    let body = |fields: usize| FIXED_HEADER + "lidar".len() + 1 + fields * 4;
+    let message = packed(&[6, 6]).unwrap();
+    assert_eq!(message.len(), body(2) + 4 * (6 + 12));
+    let planes = message[body(2)..].chunks(4).skip(6);
+    let expected = 1f32.to_le_bytes().into_iter().chain(2f32.to_le_bytes());
+    let expected: Vec<_> = expected.take(6).collect();
+    let found: Vec<_> = planes.map(|plane| plane[0]).collect();
+    assert_eq!(found, [&expected[..], &expected[..]].concat());
+    assert!(packed(&[6, 7]).is_none());
+    assert!(packed(&[12, 1]).is_none());
+}
+
+#[test]
+fn a_coordinate_too_far_for_any_step_is_not_packed() {
+    let farthest = |v| pack(&Cloud::of(&[[0.0, v, 0.0], [1.0, 2.0, 3.0]]).cdr());
+    assert_eq!(u32_at(&farthest(1.3e8).unwrap(), 20), 4_194_304_000);
+    for v in [1.4e8, f32::MAX, f32::MIN] {
+        assert!(farthest(v).is_none());
+        let cdr = Cloud::of(&[[0.0, v, 0.0]]).cdr();
+        assert!(pack_scalar(&cdr).is_none());
+    }
 }
 
 #[test]

@@ -59,22 +59,20 @@ class Device:
 
     async def time_s(self):
         """Returns the device's clock in seconds since the Unix epoch."""
-        return int(await self.run("date +%s"))
+        return parse_time(await self.run("date +%s.%N"))
 
-    async def lagged_messages(self, since_s):
-        """Returns how many messages websrv logged as skipped since `since_s`.
-
-        The count covers every topic connection. Returns None if websrv's log
-        cannot be read.
-        """
+    async def skips(self, since_s, until_s):
+        """Returns what websrv logged as skipped between two times of the
+        device's clock, as `parse_skips` does."""
         output = await self.run(
             "units='-u websrv -u edgefirst-websrv'\n"
             '[ -n "$(journalctl $units -n 1 -o cat -q 2>/dev/null)" ] || exit 0\n'
             "echo readable\n"
-            'journalctl $units --since "@$1" -o cat -q | grep "lagged by" || true\n',
-            since_s,
+            'journalctl $units --since "@$1" -o short-unix -q '
+            '| grep -e "lagged by" -e "point clouds in" || true\n',
+            int(since_s),
         )
-        return parse_lagged(output)
+        return parse_skips(output, since_s, until_s)
 
 
 async def traffic_rules():
@@ -93,13 +91,43 @@ def parse_traffic_rules(output):
     return [f"{rule.group(1)} on {rule.group(2)}" for rule in found if rule]
 
 
-def parse_lagged(output):
-    """Returns the messages skipped according to the output of `lagged_messages`."""
+def parse_time(output):
+    """Returns the seconds in the output of `date +%s.%N`. The fraction is left
+    out if `date` cannot write it."""
+    return float(re.match(r"\d+(\.\d+)?", output).group())
+
+
+def parse_skips(output, since_s, until_s):
+    """Returns the messages and scans skipped between `since_s` and `until_s`
+    according to the journal lines in the output of `Device.skips`.
+
+    `messages` counts what full queues lost, over all topics. `scans` holds the
+    skipped point clouds by topic and connection number. A log line covers a
+    length of time: `least` counts the lines that lie within the two times, and
+    `most` also those that lie partly within them. Returns None if the journal
+    could not be read.
+    """
     lines = output.splitlines()
     if not lines or lines[0] != "readable":
         return None
-    counts = (re.search(r"lagged by (\d+) messages", line) for line in lines[1:])
-    return sum(int(match.group(1)) for match in counts if match)
+    messages, scans = 0, {}
+    for line in lines[1:]:
+        written_s = float(line.split(" ", 1)[0])
+        if lagged := re.search(r"lagged by (\d+) messages", line):
+            if since_s <= written_s <= until_s:
+                messages += int(lagged.group(1))
+        elif skipped := re.search(
+            r"WebSocket (\d+) on (.+) skipped (\d+) point clouds in ([\d.]+) s", line
+        ):
+            number, topic, count, period_s = skipped.groups()
+            started_s = written_s - float(period_s)
+            if started_s >= until_s or written_s <= since_s:
+                continue
+            entry = scans.setdefault(topic, {}).setdefault(number, {"least": 0, "most": 0})
+            entry["most"] += int(count)
+            if started_s >= since_s and written_s <= until_s:
+                entry["least"] += int(count)
+    return {"messages": messages, "scans": scans}
 
 
 def _parse_process(line):

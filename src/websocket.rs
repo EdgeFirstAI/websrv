@@ -19,7 +19,7 @@ use log::{debug, error, info, warn};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, watch};
@@ -489,6 +489,8 @@ struct RelayEntry {
 pub struct TopicRelays {
     entries: Mutex<HashMap<String, RelayEntry>>,
     active_subscribers: AtomicUsize,
+    /// Number of viewers that have joined so far.
+    joined: AtomicU64,
 }
 
 impl TopicRelays {
@@ -556,6 +558,7 @@ impl TopicRelays {
             relays: self.clone(),
             topic: topic.to_string(),
             relay: Arc::downgrade(&relay),
+            number: self.joined.fetch_add(1, Ordering::Relaxed) + 1,
         };
         (relay.viewer(timing), membership)
     }
@@ -566,6 +569,8 @@ struct Membership {
     relays: Arc<TopicRelays>,
     topic: String,
     relay: Weak<Relay>,
+    /// Number of the viewer, different for each one.
+    number: u64,
 }
 
 impl Drop for Membership {
@@ -745,6 +750,18 @@ where
 struct SkipLog {
     logged: u64,
     logged_at: Instant,
+    /// Last time at which every skipped cloud had been logged.
+    clear_at: Instant,
+}
+
+/// Point clouds that a connection skipped since the last log message.
+#[derive(Debug, PartialEq)]
+struct Skips {
+    count: u64,
+    /// Length of time in which they were skipped.
+    period: Duration,
+    /// Clouds skipped since the connection opened.
+    total: u64,
 }
 
 impl SkipLog {
@@ -752,32 +769,51 @@ impl SkipLog {
         Self {
             logged: 0,
             logged_at: now,
+            clear_at: now,
         }
     }
 
-    /// Returns how many of `skipped` clouds have not been logged, if there are
-    /// any and [`SKIP_LOG_INTERVAL`] has passed, and counts them as logged.
-    fn due(&mut self, skipped: u64, now: Instant) -> Option<u64> {
+    /// Returns the clouds to log at `now`, when `skipped` clouds have been
+    /// skipped in all, and counts them as logged. Returns `None` if there are
+    /// none or [`SKIP_LOG_INTERVAL`] has not passed.
+    fn due(&mut self, skipped: u64, now: Instant) -> Option<Skips> {
+        if skipped == self.logged {
+            self.clear_at = now;
+            return None;
+        }
         if now.duration_since(self.logged_at) < SKIP_LOG_INTERVAL {
             return None;
         }
-        self.rest(skipped).inspect(|_| self.logged_at = now)
+        self.rest(skipped, now)
     }
 
-    /// Returns how many of `skipped` clouds have not been logged, if there are
-    /// any, and counts them as logged.
-    fn rest(&mut self, skipped: u64) -> Option<u64> {
-        let count = skipped - self.logged;
-        self.logged = skipped;
-        (count > 0).then_some(count)
+    /// Does the same as [`due`](Self::due) whatever time has passed.
+    fn rest(&mut self, skipped: u64, now: Instant) -> Option<Skips> {
+        if skipped == self.logged {
+            return None;
+        }
+        let skips = Skips {
+            count: skipped - self.logged,
+            period: now.duration_since(self.clear_at),
+            total: skipped,
+        };
+        *self = Self {
+            logged: skipped,
+            logged_at: now,
+            clear_at: now,
+        };
+        Some(skips)
     }
 }
 
-fn log_skipped(topic: &str, count: u64, total: u64) {
-    warn!(
-        "WebSocket {topic} lagged by {count} messages, replaced by newer point clouds \
-         ({total} since it opened)"
-    );
+/// Returns the log message about the clouds that the connection `name` skipped.
+fn skip_message(name: &str, skips: &Skips) -> String {
+    format!(
+        "WebSocket {name} skipped {} point clouds in {:.3} s, {} since it opened",
+        skips.count,
+        skips.period.as_secs_f64(),
+        skips.total
+    )
 }
 
 /// Forwards the messages of `viewer` to a client until the client leaves, a
@@ -785,8 +821,9 @@ fn log_skipped(topic: &str, count: u64, total: u64) {
 ///
 /// If the viewer reports timing, point clouds are followed by timing messages
 /// and pings in `stream` are answered. Returns how many point clouds were replaced
-/// before they were sent or were still waiting at the end.
-async fn serve_viewer<S, C>(mut viewer: Viewer, topic: &str, sink: &mut S, stream: &mut C) -> u64
+/// before they were sent or were still waiting at the end. `name` stands for
+/// the connection in log messages.
+async fn serve_viewer<S, C>(mut viewer: Viewer, name: &str, sink: &mut S, stream: &mut C) -> u64
 where
     S: Sink<Frame> + Unpin,
     C: Stream<Item = Frame> + Unpin,
@@ -808,7 +845,7 @@ where
                         if !send_scan(sink, scan, timing).await { break; }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        warn!("WebSocket {topic} lagged by {n} messages, resuming with the oldest still queued");
+                        warn!("WebSocket {name} lagged by {n} messages, resuming with the oldest still queued");
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         while let Some(scan) = viewer.scans.take() {
@@ -822,8 +859,8 @@ where
                 }
             }
             scan = viewer.scans.next() => {
-                if let Some(count) = skip_log.due(viewer.scans.skipped, Instant::now()) {
-                    log_skipped(topic, count, viewer.scans.skipped);
+                if let Some(skips) = skip_log.due(viewer.scans.skipped, Instant::now()) {
+                    warn!("{}", skip_message(name, &skips));
                 }
                 if !send_scan(sink, scan, timing).await { break; }
             }
@@ -862,8 +899,8 @@ where
     }
 
     let skipped = viewer.scans.finish();
-    if let Some(count) = skip_log.rest(skipped) {
-        log_skipped(topic, count, skipped);
+    if let Some(skips) = skip_log.rest(skipped, Instant::now()) {
+        warn!("{}", skip_message(name, &skips));
     }
     skipped
 }
@@ -924,7 +961,7 @@ pub async fn websocket_handler<T: WebSocketContext>(
     );
 
     tokio::spawn(async move {
-        let _membership = membership;
+        let name = format!("{} on {topic}", membership.number);
         let ws = match ws_future.await {
             Ok(ws) => ws,
             Err(e) => {
@@ -933,7 +970,8 @@ pub async fn websocket_handler<T: WebSocketContext>(
             }
         };
         let (mut sink, mut stream) = ws.split();
-        serve_viewer(viewer, &topic, &mut sink, &mut stream).await;
+        serve_viewer(viewer, &name, &mut sink, &mut stream).await;
+        drop(membership);
     });
 
     response.into_response()
@@ -1413,14 +1451,37 @@ mod tests {
     #[test]
     fn skipped_scans_are_logged_at_intervals() {
         let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let skips = |count, seconds, total| {
+            Some(Skips {
+                count,
+                period: Duration::from_secs(seconds),
+                total,
+            })
+        };
         let mut log = SkipLog::new(start);
-        assert_eq!(log.due(3, start + SKIP_LOG_INTERVAL / 2), None);
-        assert_eq!(log.due(5, start + SKIP_LOG_INTERVAL), Some(5));
-        assert_eq!(log.due(7, start + SKIP_LOG_INTERVAL * 3 / 2), None);
-        assert_eq!(log.due(7, start + SKIP_LOG_INTERVAL * 2), Some(2));
-        assert_eq!(log.due(7, start + SKIP_LOG_INTERVAL * 3), None);
-        assert_eq!(log.rest(8), Some(1));
-        assert_eq!(log.rest(8), None);
+        assert_eq!(log.due(0, at(2)), None);
+        assert_eq!(log.due(3, at(5)), None);
+        assert_eq!(log.due(5, at(10)), skips(5, 8, 5));
+        assert_eq!(log.due(7, at(15)), None);
+        assert_eq!(log.due(9, at(20)), skips(4, 10, 9));
+        assert_eq!(log.due(9, at(60)), None);
+        assert_eq!(log.due(10, at(61)), skips(1, 1, 10));
+        assert_eq!(log.rest(12, at(64)), skips(2, 3, 12));
+        assert_eq!(log.rest(12, at(65)), None);
+    }
+
+    #[test]
+    fn the_message_about_skipped_scans_names_the_connection_and_the_period() {
+        let skips = Skips {
+            count: 97,
+            period: Duration::from_millis(10_042),
+            total: 312,
+        };
+        assert_eq!(
+            skip_message("7 on fusion/lidar", &skips),
+            "WebSocket 7 on fusion/lidar skipped 97 point clouds in 10.042 s, 312 since it opened"
+        );
     }
 
     #[test]

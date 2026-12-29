@@ -25,6 +25,8 @@ from report import render
 RESULT_VERSION = 2
 PAGE_REPORT_VERSION = 1
 OFFSET_INTERVAL_S = 20
+CLOSE_S = 6
+"""Time in which websrv notices that a page has gone and logs what it skipped."""
 PAGES = {
     "none": None,
     "lidar": {"path": "/lidar", "color_mode": "vision_class", "topic": "fusion/lidar"},
@@ -158,12 +160,14 @@ async def poll_offsets(viewers, offsets):
 
 async def measure_pages(viewers, taps, device, arguments):
     """Measures for the duration of a run. Returns the device's readings, what
-    each viewer recorded, and the length of the measurement in seconds."""
+    each viewer recorded, the length of the measurement in seconds, and its
+    start and end by the device's clock."""
     offsets = [[] for _ in viewers]
     starts = [await viewer.reset() for viewer in viewers]
     for tap in taps:
         tap.reset()
     started = time.monotonic()
+    since = asyncio.create_task(device.time_s())
     poll = asyncio.create_task(poll_offsets(viewers, offsets))
     readings = asyncio.create_task(
         device.sample(arguments.interval, int(arguments.duration / arguments.interval) + 1)
@@ -180,13 +184,14 @@ async def measure_pages(viewers, taps, device, arguments):
         if reading := await viewer.read_offset():
             taken.append(reading)
     elapsed_s = time.monotonic() - started
+    window = (await since, await device.time_s())
     pages = [await viewer.read_report() for viewer in viewers]
     page = page_for(arguments)
     for (report, _), start in zip(pages, starts):
         check_page(page, report, start)
     topic_messages = [(tap, tap.messages, tap.disconnects) for tap in taps]
     host, samples = await readings
-    return host, samples, pages, offsets, topic_messages, elapsed_s
+    return host, samples, pages, offsets, topic_messages, elapsed_s, window
 
 
 async def run_once(arguments, device, versions, repeat):
@@ -210,11 +215,12 @@ async def run_once(arguments, device, versions, repeat):
         browser = await viewers[0].describe() if viewers else None
 
         await asyncio.sleep(arguments.warmup)
-        since_s = await device.time_s()
-        host, samples, pages, offsets, topic_messages, elapsed_s = await measure_pages(
+        host, samples, pages, offsets, topic_messages, elapsed_s, window = await measure_pages(
             viewers, taps, device, arguments
         )
-        lagged = await device.lagged_messages(since_s)
+    if viewers:
+        await asyncio.sleep(CLOSE_S)
+    skips = await device.skips(*window) or {"messages": None, "scans": None}
 
     period = 1000 / arguments.scan_rate if arguments.scan_rate else None
     summaries = [
@@ -246,7 +252,8 @@ async def run_once(arguments, device, versions, repeat):
         },
         "versions": versions,
         "device": device_module.summarize(host, samples, url_port(arguments.url)),
-        "lagged_messages": lagged,
+        "lagged_messages": skips["messages"],
+        "skipped_scans": skips["scans"],
         "topics": {
             tap.topic: {**analysis.summarize_topic(messages, elapsed_s), "disconnects": ended}
             for tap, messages, ended in topic_messages

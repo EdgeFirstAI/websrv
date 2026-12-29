@@ -253,7 +253,7 @@ python -m unittest discover -s tools/stream-bench/tests -t tools/stream-bench
 - Ensure certificate is accepted by browser
 
 **Point clouds are skipped**:
-- The log line `WebSocket <topic> lagged by <n> messages, replaced by newer point clouds` counts the clouds that a slow client did not get
+- The log line `WebSocket <number> on <topic> skipped <n> point clouds in <seconds> s` counts the clouds that a slow client did not get
 - A client that keeps skipping has a slower network or page than the topic's rate needs
 
 ## CI/CD Testing

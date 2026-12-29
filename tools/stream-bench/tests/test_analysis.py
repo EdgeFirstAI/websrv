@@ -117,13 +117,14 @@ class SlotsTest(unittest.TestCase):
 class QueueTest(unittest.TestCase):
     def test_counts_what_is_not_done(self):
         self.assertEqual(analysis.queue_depths([0, 10, 20, 30], [25, 26, 27, 31]), [0, 1, 2, 0])
+        self.assertEqual(analysis.queue_depths([0, 10], [-5, 5]), [0, 0])
 
 
 class ScansTest(unittest.TestCase):
-    def summarize(self, scans, offset=0.0, window_ms=1000):
+    def summarize(self, scans, offset=0.0, window_ms=1000, period=None):
         report = make_report(scans, offset)
         ended = START_MS + window_ms - offset
-        return analysis.summarize_scans(report, [reading(START_MS, offset)], ended)
+        return analysis.summarize_scans(report, [reading(START_MS, offset)], ended, period)
 
     def test_times_are_in_the_device_clock(self):
         scans = [make_scan(START_MS + i * 100, 12_345.5) for i in range(10)]
@@ -151,6 +152,35 @@ class ScansTest(unittest.TestCase):
     def test_scans_behind(self):
         scans = [make_scan(START_MS + i * 100, 0, decoded=350, arrived=340) for i in range(10)]
         self.assertEqual(self.summarize(scans)["scans_behind"]["max"], 3)
+
+    def test_scans_behind_counts_those_that_never_arrived(self):
+        scans = [
+            make_scan(START_MS + i * 100, 0, written=390, arrived=395, decoded=400)
+            for i in range(0, 50, 5)
+        ]
+        summary = self.summarize(scans, window_ms=5000, period=100)
+        self.assertGreaterEqual(summary["slots"], 46)
+        self.assertEqual(summary["scans_behind"]["max"], 7)
+        self.assertEqual(summary["scans_behind_range"], [0, 7])
+
+    def test_scans_behind_has_the_range_of_the_clock_offset(self):
+        scans = [make_scan(START_MS + i * 100, 0, arrived=100, decoded=130) for i in range(20)]
+        report = make_report(scans, 0)
+        ended = START_MS + 2000
+        summary = analysis.summarize_scans(report, [reading(START_MS, 0, 300)], ended)
+        self.assertEqual(summary["scans_behind"]["max"], 1)
+        self.assertEqual(summary["scans_behind_range"], [0, 4])
+
+    def test_a_full_record_counts_from_its_first_scan(self):
+        capped = analysis.MAX_SCANS
+        self.addCleanup(setattr, analysis, "MAX_SCANS", capped)
+        analysis.MAX_SCANS = 10
+        scans = [make_scan(START_MS + 5000 + i * 100, 0) for i in range(10)]
+        summary = self.summarize(scans, window_ms=6000)
+        self.assertTrue(summary["record_full"])
+        self.assertEqual(summary["slots"], 10)
+        self.assertAlmostEqual(summary["mbit_s"], 41.2, places=1)
+        self.assertFalse(self.summarize(scans[1:], window_ms=6000)["record_full"])
 
     def test_a_scan_the_page_skipped_is_not_behind_for_ever(self):
         scans = [

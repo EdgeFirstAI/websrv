@@ -19,13 +19,17 @@ class Device:
     def __init__(self, ssh=None):
         self.ssh = ssh
 
+    def command(self, args):
+        """Returns the command that runs a script from its standard input with
+        the arguments `args`."""
+        if not self.ssh:
+            return ["sh", "-s", "--", *(str(a) for a in args)]
+        remote = " ".join(["sh", "-s", "--", *(shlex.quote(str(a)) for a in args)])
+        return ["ssh", "-o", "BatchMode=yes", "--", self.ssh, remote]
+
     async def run(self, script, *args):
         """Returns the standard output of the shell script `script`."""
-        if self.ssh:
-            remote = " ".join(["sh", "-s", "--", *(shlex.quote(str(a)) for a in args)])
-            command = ["ssh", "-o", "BatchMode=yes", self.ssh, remote]
-        else:
-            command = ["sh", "-s", "--", *(str(a) for a in args)]
+        command = self.command(args)
         process = await asyncio.create_subprocess_exec(
             *command,
             stdin=asyncio.subprocess.PIPE,
@@ -71,6 +75,22 @@ class Device:
             since_s,
         )
         return parse_lagged(output)
+
+
+async def traffic_rules():
+    """Returns the limits that `tc` has set on this computer's interfaces."""
+    return parse_traffic_rules(
+        await Device().run("command -v tc >/dev/null || exit 0\ntc qdisc show\n")
+    )
+
+
+def parse_traffic_rules(output):
+    """Returns the network emulators and ingress rules in the output of
+    `tc qdisc show`."""
+    found = (
+        re.match(r"qdisc (netem|ingress) .*?\bdev (\S+)", line) for line in output.splitlines()
+    )
+    return [f"{rule.group(1)} on {rule.group(2)}" for rule in found if rule]
 
 
 def parse_lagged(output):

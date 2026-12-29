@@ -38,6 +38,12 @@ def median_of(results, read):
     return statistics.median(values) if values else None
 
 
+def highest_of(results, read):
+    """Returns the largest value that `read` returns over `results`, leaving
+    out None. Returns None when nothing is left."""
+    return max((value for value in map(read, results) if value is not None), default=None)
+
+
 def viewer_scans(result):
     """Returns the scan summaries of the viewers that received scans."""
     summaries = (viewer["summary"]["scans"] for viewer in result["viewers"])
@@ -104,6 +110,9 @@ def scans_row(results):
         if share is None
         else f"{100 * share:.1f}% of the sensor's period, {100 * known:.1f}% of those received"
     )
+    skipped = highest_of(results, lambda r: r["lagged_messages"])
+    if verdict == UNDECIDED and skipped:
+        measured += f"; websrv skipped {skipped} messages, which may include the missing scans"
     return "Scans decoded in the browser", "at least 99% of those published", measured, verdict
 
 
@@ -122,12 +131,15 @@ def latency_rows(results):
     return rows
 
 
-def websrv_rows(results, others):
-    """Returns the rows on websrv's CPU use of a run with two viewers."""
+def websrv_rows(results, others, baseline=None):
+    """Returns the rows on websrv's CPU use of a run with two viewers.
+
+    `others` and `baseline` hold groups of results, as `group` returns them.
+    """
     config = results[0]["config"]
 
-    def with_viewers(count):
-        for candidate in others.values():
+    def with_viewers(count, groups=others):
+        for candidate in groups.values():
             other = candidate[0]["config"]
             same = all(other[name] == config[name] for name in ("source", "model"))
             if count:
@@ -141,6 +153,12 @@ def websrv_rows(results, others):
     none, one, two = with_viewers(0), with_viewers(1), median_of(results, websrv_cpu)
     first = None if None in (none, one) else one - none
     second = None if None in (one, two) else two - one
+    idle, viewed = with_viewers(0, baseline or {}), with_viewers(1, baseline or {})
+    before = None if None in (idle, viewed) else viewed - idle
+    if None in (first, before):
+        change = NOT_MEASURED
+    else:
+        change = MET if first < before else MISSED
     return [
         (
             "websrv CPU for the first viewer",
@@ -153,6 +171,12 @@ def websrv_rows(results, others):
             "10% of one core",
             number(second, "%"),
             judge(second, 10),
+        ),
+        (
+            "websrv CPU for the first viewer, against the baseline",
+            "less" if before is None else f"less than {before:.1f}%",
+            number(first, "%"),
+            change,
         ),
     ]
 
@@ -188,7 +212,7 @@ def rate_rows(results, others):
 def main_thread_row(results):
     """Returns the row on the longest decoding: missed over 8 ms, otherwise not
     decided."""
-    longest = median_of(results, lambda r: worst(r, lambda s: (s["decode_ms"] or {}).get("max")))
+    longest = highest_of(results, lambda r: worst(r, lambda s: (s["decode_ms"] or {}).get("max")))
     if longest is None:
         verdict = NOT_MEASURED
     else:
@@ -200,7 +224,7 @@ def main_thread_row(results):
 def bandwidth_row(results):
     value = median_of(results, lambda r: worst(r, lambda s: s["mbit_s"]))
     return (
-        "Point cloud bandwidth for each viewer",
+        "Point cloud for each viewer, after decompression",
         "10 Mbit/s",
         number(value, " Mbit/s"),
         judge(value, 10),
@@ -220,9 +244,21 @@ def memory_row(results):
 
 
 def poor_network_rows(results):
-    behind = median_of(
-        results, lambda r: worst(r, lambda s: (s.get("scans_behind") or {}).get("max"))
-    )
+    def highest(read):
+        return highest_of(results, lambda r: worst(r, read))
+
+    behind = highest(lambda s: (s.get("scans_behind") or {}).get("max"))
+    if behind is None:
+        measured, verdict = "-", NOT_MEASURED
+    else:
+        least = highest(lambda s: s.get("scans_behind_range", [None])[0])
+        most = highest(lambda s: s.get("scans_behind_range", [None])[-1])
+        doubt = highest(lambda s: s.get("clock_uncertainty_ms"))
+        measured = (
+            f"{behind:.0f}, from {least:.0f} to {most:.0f} "
+            f"with a clock uncertainty of {doubt:.1f} ms"
+        )
+        verdict = MET if most <= 2 else MISSED if least > 2 else UNDECIDED
 
     def drawn_share(result):
         shares = [scans["drawn"] / scans["slots"] for scans in viewer_scans(result)]
@@ -230,7 +266,7 @@ def poor_network_rows(results):
 
     shown = median_of(results, drawn_share)
     return [
-        ("Scans behind, at most", "2", number(behind, digits=0), judge(behind, 2)),
+        ("Scans behind, at most", "2", measured, verdict),
         (
             "Scans shown",
             "at least 50%",
@@ -240,14 +276,14 @@ def poor_network_rows(results):
     ]
 
 
-def target_rows(results, groups):
+def target_rows(results, groups, baseline=None):
     """Returns (measure, target, measured, verdict) for each target that
     applies to a configuration."""
     config = results[0]["config"]
     rows = []
     if config["viewers"] == 2 and config["network"] in GOOD_NETWORKS:
         rows += [scans_row(results), *latency_rows(results), bandwidth_row(results)]
-        rows += websrv_rows(results, groups)
+        rows += websrv_rows(results, groups, baseline)
         rows += rate_rows(results, groups)
         rows.append(main_thread_row(results))
     if config["viewers"] == 1 and config["network"] == "poor":
@@ -289,6 +325,13 @@ def slowest_clock(result):
     return min(values) if values else None
 
 
+def busiest_interface(result):
+    """Returns the Mbit/s the device sent on the network interface that sent
+    the most, or None."""
+    sent = result["device"]["sent_mbit_s"]
+    return max((rate for name, rate in sent.items() if name != "lo"), default=None)
+
+
 def measurement_rows(results):
     """Returns (measure, text) for everything a configuration recorded."""
 
@@ -305,6 +348,9 @@ def measurement_rows(results):
     def fewest(name):
         return lambda result: min((scans[name] for scans in viewer_scans(result)), default=None)
 
+    def behind_end(index):
+        return lambda scans: (scans.get("scans_behind_range") or (None, None))[index]
+
     def page(read):
         return lambda result: max(
             (value for v in result["viewers"] if (value := read(v["summary"])) is not None),
@@ -316,7 +362,15 @@ def measurement_rows(results):
         ("Scans decoded", range_text(results, fewest("decoded"), 0)),
         ("Scans drawn", range_text(results, fewest("drawn"), 0)),
         ("Scans in the sensor's period", range_text(results, scan("slots"), 0)),
-        ("Point cloud, Mbit/s for a viewer", range_text(results, scan("mbit_s"))),
+        ("Sensor's period, ms", range_text(results, scan("period_ms"))),
+        (
+            "Point cloud after decompression, Mbit/s for a viewer",
+            range_text(results, scan("mbit_s")),
+        ),
+        (
+            "Sent by the device on its busiest interface, Mbit/s",
+            range_text(results, busiest_interface),
+        ),
     ]
     for name, text in (
         ("stamp_to_received", "Stamp to received by websrv"),
@@ -334,6 +388,12 @@ def measurement_rows(results):
         ("Clock uncertainty, ms", range_text(results, scan("clock_uncertainty_ms"), 2)),
         ("Scans waiting in websrv, most", range_text(results, scan("websrv_queue", "max"), 0)),
         ("Scans behind, most", range_text(results, scan("scans_behind", "max"), 0)),
+        (
+            "Scans behind, most, at the ends of the uncertainty",
+            "; ".join(
+                range_text(results, lambda r, i=i: worst(r, behind_end(i)), 0) for i in (0, 1)
+            ),
+        ),
         (
             "Messages websrv skipped, all topics",
             range_text(results, lambda r: r["lagged_messages"], 0),
@@ -414,15 +474,33 @@ def warnings(results):
     untimed = sum(scans["arrived"] - scans["timed"] for r in results for scans in viewer_scans(r))
     if untimed:
         found.append(f"{untimed} scans have no timing message or no clock offset.")
+    if any(scans.get("record_full") for r in results for scans in viewer_scans(r)):
+        found.append(
+            "A page's record of scans was full: the run was too long for it, and only the "
+            "newest scans were counted."
+        )
+    rules = {
+        rule
+        for r in results
+        if r["config"]["network"] != "poor"
+        for rule in r["client"]["traffic_rules"]
+    }
+    if rules:
+        found.append(
+            "Traffic rules were in place on the computer in runs that were not on the poor "
+            f"network: {', '.join(sorted(rules))}."
+        )
     ended = sum(topic["disconnects"] for r in results for topic in r["topics"].values())
     if ended:
         found.append(f"The connections that measure rates ended {ended} times.")
     return found
 
 
-def render(results):
-    """Returns the tables of `results` as markdown."""
+def render(results, baseline=()):
+    """Returns the tables of `results` as markdown. `baseline` holds earlier
+    results that some targets are compared with."""
     groups = group(results)
+    earlier = group(baseline)
     lines = ["## Versions", ""]
     seen = {}
     for result in results:
@@ -437,7 +515,7 @@ def render(results):
     rows = [
         (describe(repeats[0]["config"]), *row)
         for repeats in groups.values()
-        for row in target_rows(repeats, groups)
+        for row in target_rows(repeats, groups, earlier)
     ]
     if rows:
         lines += table(("Run", "Measure", "Target", "Measured", "Result"), rows)

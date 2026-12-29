@@ -17,13 +17,16 @@ The program is `target/aarch64-unknown-linux-gnu/release/pack-timing`. It needs 
 ## Run
 
 ```bash
-pack-timing [--core N] [--repeats N] [--interval MS] [--rate HZ] <DIRECTORY>
+pack-timing [--published] [--core N] [--repeats N] [--interval MS] [--rate HZ] <DIRECTORY>
 ```
 
 The directory holds the scans: every `.cdr` file is one `sensor_msgs/msg/PointCloud2` message as published. Before it times anything, the program checks that the scalar and the NEON packing give the same bytes for each scan, and stops if they don't.
 
+With `--published` it does not pack anything. The files can then be messages of any type, and it times compressing them as they are, the way websrv compresses the topics that it sends compressed. Use one directory for each topic, with messages that follow each other, because a connection's compressor remembers the messages before.
+
 | Option | Default | Meaning |
 |---|---|---|
+| `--published` | off | Only compress the messages as published |
 | `--core` | 3 | The core it runs on |
 | `--repeats` | 5 | How often each method goes through the scans |
 | `--interval` | 0 | Milliseconds from one scan to the next. With 100, the caches hold as little of the last scan as they do in websrv at 10 Hz |
@@ -39,8 +42,11 @@ The output is a Markdown table. Times are CPU time of the one thread, so other p
 | `zlib-rs level L, window W` | Deflating packed scans as one WebSocket connection does, with a window of 2^W bytes |
 | `miniz_oxide level L` | The same with the other deflate implementation, whose window is always 32 kB |
 | `nothing carried` | The compressor starts afresh for each scan |
+| `whole message in one call` | Each scan becomes a deflate stream of its own, which can be made once for all viewers |
 | `zstd level 1` | Compressing each packed scan on its own with zstd |
 | `Plain scan` | Deflating the scan as published, for comparison |
+
+With `--published` the rows are the size as published and both deflate implementations at level 1, with and without the messages before carried over.
 
 ## Tests
 

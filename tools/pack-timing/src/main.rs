@@ -1,7 +1,7 @@
 // Copyright 2026 Au-Zone Technologies Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Times the packing and compression of recorded point clouds. See README.md.
+//! Times the packing and compression of recorded messages. See README.md.
 
 #[path = "../../../src/packed_cloud/mod.rs"]
 #[allow(dead_code)]
@@ -21,12 +21,14 @@ Usage: pack-timing [OPTIONS] <DIRECTORY>
 
 Times packing and compressing every .cdr file of a directory.
 
+  --published        Only compress the messages as published, of any type
   --core <N>         CPU core to run on [default: 3]
   --repeats <N>      Times each method goes through the scans [default: 5]
   --interval <MS>    Time from one scan to the next, 0 for none [default: 0]
   --rate <HZ>        Scans a second for the bandwidth and load columns [default: 10]";
 
 struct Settings {
+    published: bool,
     core: usize,
     repeats: usize,
     interval: Duration,
@@ -36,6 +38,7 @@ struct Settings {
 
 fn settings() -> Option<Settings> {
     let mut settings = Settings {
+        published: false,
         core: 3,
         repeats: 5,
         interval: Duration::ZERO,
@@ -45,6 +48,7 @@ fn settings() -> Option<Settings> {
     let mut arguments = env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            "--published" => settings.published = true,
             "--core" => settings.core = arguments.next()?.parse().ok()?,
             "--repeats" => settings.repeats = arguments.next()?.parse().ok()?,
             "--interval" => {
@@ -189,6 +193,11 @@ fn miniz(level: i32, carried: bool) -> Method {
     deflate(Miniz(engine), carried)
 }
 
+/// Compresses each message into a stream of its own, in one call.
+fn miniz_once(level: u8) -> Method {
+    Box::new(move |scan| miniz_oxide::deflate::compress_to_vec(scan, level).len())
+}
+
 fn zstd(level: i32) -> Method {
     let mut engine = zstd::bulk::Compressor::new(level).expect("the zstd compressor starts");
     Box::new(move |scan| engine.compress(scan).expect("zstd compresses a scan").len())
@@ -224,7 +233,7 @@ fn time(name: &str, scans: &[Vec<u8>], settings: &Settings, mut method: Method) 
     times.sort_unstable_by(f64::total_cmp);
     sizes.sort_unstable_by(f64::total_cmp);
     println!(
-        "| {name} | {:.1} | {:.1} | {:.2} | {:.2} | {:.2} | {:.1} |",
+        "| {name} | {:.2} | {:.3} | {:.3} | {:.3} | {:.3} | {:.2} |",
         percentile(&sizes, 0.5) / 1e3,
         mean_size * 8.0 * settings.rate / 1e6,
         percentile(&times, 0.5),
@@ -243,12 +252,8 @@ fn read_scans(directory: &Path) -> io::Result<Vec<Vec<u8>>> {
     paths.iter().map(fs::read).collect()
 }
 
-fn run(settings: &Settings) -> Result<(), String> {
-    let directory = Path::new(&settings.directory);
-    let scans = read_scans(directory).map_err(|e| format!("{}: {e}", settings.directory))?;
-    if scans.is_empty() {
-        return Err(format!("{} holds no .cdr files", settings.directory));
-    }
+/// Packs every scan, and fails if the scalar and the NEON packing differ.
+fn pack_all(scans: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
     let mut packed = Vec::new();
     for (index, scan) in scans.iter().enumerate() {
         let message = packed_cloud::pack_scalar(scan)
@@ -258,11 +263,14 @@ fn run(settings: &Settings) -> Result<(), String> {
         }
         packed.push(message);
     }
-    pin_to(settings.core).map_err(|e| format!("core {}: {e}", settings.core))?;
+    Ok(packed)
+}
 
+fn print_header(count: usize, settings: &Settings) {
     println!(
-        "{} scans, {} repeats, {} ms apart, core {}, {}\n",
-        scans.len(),
+        "{}: {} messages, {} repeats, {} ms apart, core {}, {}\n",
+        settings.directory,
+        count,
         settings.repeats,
         settings.interval.as_millis(),
         settings.core,
@@ -273,32 +281,72 @@ fn run(settings: &Settings) -> Result<(), String> {
         settings.rate
     );
     println!("|---|---|---|---|---|---|---|");
+}
+
+/// Times compressing the messages with each deflate implementation.
+fn time_published(messages: &[Vec<u8>], settings: &Settings) {
+    let unpaced = Settings {
+        interval: Duration::ZERO,
+        directory: String::new(),
+        ..*settings
+    };
+    time("As published", messages, &unpaced, Box::new(<[u8]>::len));
+    for (name, carried) in [("", true), (", nothing carried", false)] {
+        let row = format!("zlib-rs level 1, window 15{name}");
+        time(&row, messages, settings, zlib_rs(1, 15, carried));
+        let row = format!("miniz_oxide level 1{name}");
+        time(&row, messages, settings, miniz(1, carried));
+    }
+}
+
+fn time_packed(scans: &[Vec<u8>], packed: &[Vec<u8>], settings: &Settings) {
     time(
         "Pack, scalar",
-        &scans,
+        scans,
         settings,
         packing(packed_cloud::pack_scalar),
     );
     if cfg!(target_arch = "aarch64") {
-        time("Pack, NEON", &scans, settings, packing(packed_cloud::pack));
+        time("Pack, NEON", scans, settings, packing(packed_cloud::pack));
     }
     for level in [1, 2] {
         for window in (9..=15).rev() {
             let name = format!("zlib-rs level {level}, window {window}");
-            time(&name, &packed, settings, zlib_rs(level, window, true));
+            time(&name, packed, settings, zlib_rs(level, window, true));
         }
         for window in [15, 12] {
             let name = format!("zlib-rs level {level}, window {window}, nothing carried");
-            time(&name, &packed, settings, zlib_rs(level, window, false));
+            time(&name, packed, settings, zlib_rs(level, window, false));
         }
         let name = format!("miniz_oxide level {level}");
-        time(&name, &packed, settings, miniz(level as i32, true));
+        time(&name, packed, settings, miniz(level as i32, true));
         let name = format!("miniz_oxide level {level}, nothing carried");
-        time(&name, &packed, settings, miniz(level as i32, false));
+        time(&name, packed, settings, miniz(level as i32, false));
     }
-    time("zstd level 1", &packed, settings, zstd(1));
+    let name = "miniz_oxide level 1, whole message in one call";
+    time(name, packed, settings, miniz_once(1));
+    time("zstd level 1", packed, settings, zstd(1));
     let name = "Plain scan, zlib-rs level 1, window 15";
-    time(name, &scans, settings, zlib_rs(1, 15, true));
+    time(name, scans, settings, zlib_rs(1, 15, true));
+}
+
+fn run(settings: &Settings) -> Result<(), String> {
+    let directory = Path::new(&settings.directory);
+    let messages = read_scans(directory).map_err(|e| format!("{}: {e}", settings.directory))?;
+    if messages.is_empty() {
+        return Err(format!("{} holds no .cdr files", settings.directory));
+    }
+    let packed = if settings.published {
+        None
+    } else {
+        Some(pack_all(&messages)?)
+    };
+    pin_to(settings.core).map_err(|e| format!("core {}: {e}", settings.core))?;
+    print_header(messages.len(), settings);
+    match packed {
+        Some(packed) => time_packed(&messages, &packed, settings),
+        None => time_published(&messages, settings),
+    }
     Ok(())
 }
 

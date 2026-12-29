@@ -383,11 +383,49 @@ async fn messages_that_are_not_clouds_pass_while_scans_wait() {
 async fn a_wildcard_connection_gets_plain_scans() {
     let server = Server::start().await;
     let mut client = server.connect("test/a", "test/*/?format=packed").await;
-    for sec in 1..=5 {
+    for sec in 1..=20 {
         let data = cloud(sec);
-        server.publish("test/a", &data).await;
+        server.publish(&format!("test/{sec}"), &data).await;
         assert_eq!(client.next().await, Message::binary(data));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clouds_published_to_wildcard_keys_share_the_limit() {
+    let server = Server::start().await;
+    let mut client = server.connect("test/a", "test/a/?format=packed").await;
+    let keys = [
+        "test/*",
+        "**",
+        "*/a",
+        "*/*",
+        "**/a",
+        "test/**",
+        "t$*/a",
+        "te$*/a",
+        "tes$*/a",
+        "$*t/a",
+        "$*st/a",
+        "$*est/a",
+        "t$*t/a",
+        "te$*t/a",
+        "t$*st/a",
+        "test/a/**",
+        "test/a",
+        "t$*/*",
+        "te$*/*",
+        "tes$*/*",
+    ];
+    for (key, sec) in keys.iter().zip(1..) {
+        server.publish(key, &cloud(sec)).await;
+        if sec <= 2 {
+            assert_eq!(client.next_packed().await, sec);
+        }
+    }
+    client.expect_silence().await;
+    client.confirm(1).await;
+    assert_eq!(client.next_packed().await, keys.len() as i32);
+    client.expect_silence().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

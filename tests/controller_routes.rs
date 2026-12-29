@@ -10,17 +10,12 @@ mod common;
 
 use std::sync::Arc;
 
-use axum::routing::post;
-use axum::Router;
 use common::{Samples, Wire};
 use edgefirst_websrv::controller::{
-    hold_stop_handler, release_stop_handler, set_mode_handler, ControllerContext,
-    ControllerPublisher, MODE_KEY, STOP_KEY,
+    routes, ControllerContext, ControllerPublisher, MODE_KEY, MODE_PATH, STOP_KEY, STOP_PATH,
 };
 use zenoh::sample::Sample;
 
-const MODE_PATH: &str = "/api/navigation/mode";
-const STOP_PATH: &str = "/api/navigation/stop";
 const MODE_ENCODING: &str = "application/cdr;std_msgs/msg/UInt8";
 const STOP_ENCODING: &str = "application/cdr;std_msgs/msg/Bool";
 
@@ -50,13 +45,7 @@ async fn start_server() -> Server {
     let ctx = Arc::new(TestContext {
         controller: ControllerPublisher::new(wire.server_session.clone()),
     });
-    let app = Router::new()
-        .route(MODE_PATH, post(set_mode_handler::<TestContext>))
-        .route(
-            STOP_PATH,
-            post(hold_stop_handler::<TestContext>).delete(release_stop_handler::<TestContext>),
-        )
-        .with_state(ctx);
+    let app = routes::<TestContext>().with_state(ctx);
     let base = common::serve(app).await;
     let stops = subscribers.remove(1);
     let modes = subscribers.remove(0);
@@ -259,4 +248,57 @@ async fn other_methods_are_not_allowed() {
     );
     common::assert_nothing_published(&server.modes).await;
     common::assert_nothing_published(&server.stops).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn routes_are_at_their_documented_paths() {
+    assert_eq!(MODE_PATH, "/api/navigation/mode");
+    assert_eq!(STOP_PATH, "/api/navigation/stop");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_from_a_page_of_another_site_are_refused_and_publish_nothing() {
+    let server = start_server().await;
+    let client = reqwest::Client::new();
+    let mode = serde_json::json!({ "mode": "drive" });
+    for (name, value) in [
+        ("sec-fetch-site", "cross-site"),
+        ("sec-fetch-site", "same-site"),
+        ("origin", "https://example.com"),
+        ("origin", "null"),
+    ] {
+        for request in [
+            client.post(&server.stop_url),
+            client.delete(&server.stop_url),
+            client.post(&server.mode_url).json(&mode),
+        ] {
+            let response = request.header(name, value).send().await.unwrap();
+            assert_eq!(response.status(), 403, "{name}: {value}");
+            let error: serde_json::Value = response.json().await.expect("error body must be JSON");
+            assert!(error["error"].is_string(), "{name}: {value}: {error}");
+        }
+    }
+    common::assert_nothing_published(&server.modes).await;
+    common::assert_nothing_published(&server.stops).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_from_a_page_of_the_server_are_served() {
+    let server = start_server().await;
+    let client = reqwest::Client::new();
+    let origin = server.stop_url.trim_end_matches(STOP_PATH).to_string();
+    for (name, value) in [
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-site", "none"),
+        ("origin", origin.as_str()),
+    ] {
+        let response = client
+            .post(&server.stop_url)
+            .header(name, value)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 204, "{name}: {value}");
+        common::next_sample(&server.stops).await;
+    }
 }

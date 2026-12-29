@@ -7,18 +7,26 @@
 //! The mode is published on [`MODE_KEY`] as a CDR `std_msgs/UInt8` and the
 //! stop on [`STOP_KEY`] as a CDR `std_msgs/Bool`.
 
+use crate::cross_site::refuse_cross_site;
 use crate::navigation::error_response;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::routing::post;
+use axum::{middleware, Json, Router};
 use edgefirst_schemas::cdr::CDR_LE_HEADER;
 use log::{error, info};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use zenoh::bytes::Encoding;
 use zenoh::qos::CongestionControl;
+
+/// Path of the route that sets the controller's mode.
+pub const MODE_PATH: &str = "/api/navigation/mode";
+
+/// Path of the routes that hold and release the operator's stop.
+pub const STOP_PATH: &str = "/api/navigation/stop";
 
 /// Zenoh application key the controller's mode is published on.
 pub const MODE_KEY: &str = "controller/mode";
@@ -176,6 +184,21 @@ pub async fn hold_stop_handler<T: ControllerContext>(State(ctx): State<Arc<T>>) 
 /// answers `204`. A failure to publish returns `500` with `{"error": "..."}`.
 pub async fn release_stop_handler<T: ControllerContext>(State(ctx): State<Arc<T>>) -> Response {
     publish_stop(ctx.as_ref(), false).await
+}
+
+/// Routes of the controller: `POST` [`MODE_PATH`], and `POST` and `DELETE`
+/// [`STOP_PATH`]. Each answers `403` with `{"error": "..."}` to a request a
+/// browser makes for a page of another site, as
+/// [`is_cross_site`](crate::cross_site::is_cross_site) tells, and publishes
+/// nothing for it.
+pub fn routes<T: ControllerContext>() -> Router<Arc<T>> {
+    Router::new()
+        .route(MODE_PATH, post(set_mode_handler::<T>))
+        .route(
+            STOP_PATH,
+            post(hold_stop_handler::<T>).delete(release_stop_handler::<T>),
+        )
+        .route_layer(middleware::from_fn(refuse_cross_site))
 }
 
 #[cfg(test)]

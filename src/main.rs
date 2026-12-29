@@ -28,10 +28,7 @@ use edgefirst_websrv::{
     args::{Args, WebUISettings},
     auth::{auth_login, auth_logout, auth_status, AuthContext},
     config::{get_config, init_config_dir, read_storage_directory, set_config},
-    controller::{
-        hold_stop_handler, release_stop_handler, set_mode_handler, ControllerContext,
-        ControllerPublisher,
-    },
+    controller::{self, ControllerContext, ControllerPublisher},
     mcap::{list_mcap_files, mcap_downloader, McapContext},
     navigation::{clear_goal_handler, set_goal_handler, GoalPublisher, NavigationContext},
     recording::{
@@ -317,14 +314,7 @@ fn common_routes(ctx: Arc<ServerContext>) -> Router {
             post(set_goal_handler::<ServerContext>).delete(clear_goal_handler::<ServerContext>),
         )
         // Navigation: mode and operator's stop of the controller
-        .route(
-            "/api/navigation/mode",
-            post(set_mode_handler::<ServerContext>),
-        )
-        .route(
-            "/api/navigation/stop",
-            post(hold_stop_handler::<ServerContext>).delete(release_stop_handler::<ServerContext>),
-        )
+        .merge(controller::routes::<ServerContext>())
         .with_state(ctx)
 }
 

@@ -11,7 +11,7 @@ Two or three sentences: which targets are met today, which are not, and by how m
 | Item | Value |
 |---|---|
 | Device | Model, serial number, on the robot or off it |
-| LiDAR | Model and rate |
+| LiDAR | Model and scan rate |
 | Recording | File name, length, and the replay command |
 | Demo laptop | Model, processor, graphics, screen, system, Chrome version |
 | Fast computer | Model, processor, graphics, screen, system, Chrome version |
@@ -27,7 +27,7 @@ Paste the Versions table. Add the version of the web UI by hand: the table shows
 
 ## Runs
 
-Two minutes after one of warm-up, three times over, unless noted. Give the reason for each run that was not made.
+Two minutes after one of warm-up, three times over, unless noted. The tool's README doesn't cover replay runs yet, so describe how each was made. Give the reason for each run that was not made.
 
 | Source | Page | Viewers | Network | Browser | Model | Made |
 |---|---|---|---|---|---|---|
@@ -55,8 +55,8 @@ Two viewers, on wired or good 5 GHz Wi-Fi, with the full navigation stack runnin
 |---|---|---|---|
 | Scans decoded in the browser | At least 99% of those published | | |
 | Scan published to decoded | 50 ms median, 100 ms at the 95th percentile | | |
-| Point cloud bandwidth | At most 10 Mbit/s for each viewer | | |
-| websrv CPU | At most 25% of one core for the first viewer and 10% more for the second | | |
+| Point cloud bandwidth | At most 10 Mbit/s for each viewer. The tool measures it after decompression | | |
+| websrv CPU | At most 25% of one core for the first viewer and less than in the baseline, and 10% more for the second | | |
 | Effect on the robot | Odometry, costmap, planner and controller rates within 2% of those with no viewer | | |
 | Page main thread | No task over 8 ms from point cloud work | | |
 | Browser memory | Steady over 30 minutes, one viewer | | |

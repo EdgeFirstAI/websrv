@@ -1,6 +1,8 @@
 # Copyright 2026 Au-Zone Technologies Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -27,6 +29,8 @@ def make_result(viewers=1, network="wired", duration=120, repeat=1, cpu=10.0, hz
         "clock_uncertainty_ms": 1.0,
         "latency_ms": {"received_to_decoded": spread(30)},
         "scans_behind": spread(1),
+        "scans_behind_range": [1, 1],
+        "record_full": False,
         "websrv_queue": spread(0),
         "arrived_before_received": 0,
         **scans,
@@ -38,7 +42,8 @@ def make_result(viewers=1, network="wired", duration=120, repeat=1, cpu=10.0, hz
         "memory": {"first_mb": 100, "last_mb": 105, "slope_mb_per_min": 0.1, "minutes": 30},
     }
     return {
-        "version": 1,
+        "version": stream_bench.RESULT_VERSION,
+        "client": {"traffic_rules": []},
         "started": f"2026-12-29T10:0{repeat}:00-07:00",
         "repeat": repeat,
         "config": {
@@ -59,6 +64,7 @@ def make_result(viewers=1, network="wired", duration=120, repeat=1, cpu=10.0, hz
             "temperature_c": {"cpu": spread(70)},
             "clock_mhz": {"cpu0": spread(1800)},
             "tcp_queue_bytes": None,
+            "sent_mbit_s": {"lo": 900.0, "eth0": 21.0, "eth1": 3.0},
         },
         "lagged_messages": 0,
         "topics": {"odometry": {"hz": hz, "disconnects": 0}},
@@ -81,7 +87,7 @@ class TargetsTest(unittest.TestCase):
         )
         self.assertEqual(found["Scans decoded in the browser"], "met")
         self.assertEqual(found["Scan received by websrv to decoded, median"], "met")
-        self.assertEqual(found["Point cloud bandwidth for each viewer"], "met")
+        self.assertEqual(found["Point cloud for each viewer, after decompression"], "met")
         self.assertEqual(found["websrv CPU for the first viewer"], "met")
         self.assertEqual(found["websrv CPU for the second viewer"], "missed")
         self.assertEqual(found["Rate of `odometry`"], "missed")
@@ -119,8 +125,49 @@ class TargetsTest(unittest.TestCase):
         )
 
     def test_poor_network(self):
-        found = verdicts(make_result(1, "poor", scans_behind=spread(3), drawn=700))
+        behind = {"scans_behind": spread(3), "scans_behind_range": [3, 4]}
+        found = verdicts(make_result(1, "poor", drawn=700, **behind))
         self.assertEqual(found, {"Scans behind, at most": "missed", "Scans shown": "met"})
+
+    def test_scans_behind_within_the_uncertainty_does_not_decide(self):
+        result = make_result(
+            1,
+            "poor",
+            scans_behind=spread(2),
+            scans_behind_range=[0, 10],
+            clock_uncertainty_ms=800.0,
+        )
+        [row] = [r for r in report.poor_network_rows([result]) if r[0].startswith("Scans behind")]
+        self.assertEqual(
+            row[2:], ("2, from 0 to 10 with a clock uncertainty of 800.0 ms", "not decided")
+        )
+
+    def test_the_worst_repeat_decides_what_must_never_happen(self):
+        behind = [
+            make_result(1, "poor", repeat=i, scans_behind=spread(n), scans_behind_range=[n, n])
+            for i, n in enumerate((1, 2, 40))
+        ]
+        self.assertEqual(verdicts(*behind)["Scans behind, at most"], "missed")
+        tasks = [make_result(2, repeat=i, decode_ms=spread(n)) for i, n in enumerate((3, 4, 60))]
+        self.assertEqual(verdicts(*tasks)["Page main thread"], "missed")
+
+    def test_scans_websrv_skipped_are_named(self):
+        result = make_result(2, slots=1300)
+        result["lagged_messages"] = 90
+        _, _, measured, verdict = report.scans_row([result])
+        self.assertEqual(verdict, "not decided")
+        self.assertIn("websrv skipped 90 messages", measured)
+        self.assertNotIn("websrv skipped", report.scans_row([make_result(2, slots=1300)])[2])
+
+    def test_websrv_cpu_against_a_baseline(self):
+        name = "websrv CPU for the first viewer, against the baseline"
+        now = report.group([make_result(0, cpu=2), make_result(1, cpu=20), make_result(2)])
+        for baseline_cpu, expected in ((40, "met"), (19, "missed")):
+            before = report.group([make_result(0, cpu=2), make_result(1, cpu=baseline_cpu)])
+            rows = {r[0]: r for r in report.websrv_rows(list(now.values())[2], now, before)}
+            self.assertEqual(rows[name][3], expected)
+        rows = {r[0]: r for r in report.websrv_rows(list(now.values())[2], now)}
+        self.assertEqual(rows[name][3], "not measured")
 
     def test_memory_needs_a_long_run(self):
         self.assertEqual(verdicts(make_result(1)), {})
@@ -144,6 +191,20 @@ class RenderTest(unittest.TestCase):
         result["viewers"] += make_result(1, drawn=700)["viewers"]
         self.assertIn("| Scans drawn | 700 |", report.render([result]))
 
+    def test_the_traffic_of_the_busiest_interface_is_shown(self):
+        text = report.render([make_result(1)])
+        self.assertIn("| Sent by the device on its busiest interface, Mbit/s | 21.0 |", text)
+
+    def test_doubts_about_a_run(self):
+        result = make_result(1, record_full=True)
+        result["client"]["traffic_rules"] = ["netem on ifb0"]
+        text = report.render([result])
+        self.assertIn("record of scans was full", text)
+        self.assertIn("netem on ifb0", text)
+        result = make_result(1, "poor")
+        result["client"]["traffic_rules"] = ["netem on ifb0"]
+        self.assertNotIn("netem", report.render([result]))
+
     def test_a_run_without_viewers(self):
         text = report.render([make_result(0)])
         self.assertIn("| Rate of `odometry`, Hz | 10.00 |", text)
@@ -163,8 +224,13 @@ class RenderTest(unittest.TestCase):
 class PagesTest(unittest.TestCase):
     PAGE = {"topic": "fusion/lidar", "scans": True}
 
-    def check(self, topic="fusion/lidar", started=5.0, scans=({},)):
-        page_report = {"topic": topic, "startedMs": started, "scans": list(scans)}
+    def check(self, topic="fusion/lidar", started=5.0, scans=({},), version=1):
+        page_report = {
+            "version": version,
+            "topic": topic,
+            "startedMs": started,
+            "scans": list(scans),
+        }
         stream_bench.check_page(self.PAGE, page_report, 5.0)
 
     def test_a_complete_report_is_accepted(self):
@@ -177,6 +243,10 @@ class PagesTest(unittest.TestCase):
     def test_a_report_that_started_again_is_refused(self):
         with self.assertRaisesRegex(stream_bench.PageError, "started again"):
             self.check(started=9.0)
+
+    def test_another_version_is_refused(self):
+        with self.assertRaisesRegex(stream_bench.PageError, "version 2"):
+            self.check(version=2)
 
     def test_a_report_without_scans_is_refused(self):
         with self.assertRaisesRegex(stream_bench.PageError, "no scans"):
@@ -197,6 +267,18 @@ class CommandTest(unittest.TestCase):
     def test_defaults(self):
         arguments = stream_bench.parse_arguments(self.RUN)
         self.assertEqual((arguments.warmup, arguments.duration, arguments.repeats), (60, 120, 3))
+
+    def test_the_poor_network_needs_the_scan_rate(self):
+        poor = [word if word != "wired" else "poor" for word in self.RUN]
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            stream_bench.parse_arguments(poor)
+        arguments = stream_bench.parse_arguments([*poor, "--scan-rate", "10"])
+        self.assertEqual(arguments.scan_rate, 10)
+
+    def test_a_baseline_is_named_after_the_results(self):
+        arguments = stream_bench.parse_arguments("report new --baseline old older".split())
+        self.assertEqual(arguments.results, [Path("new")])
+        self.assertEqual(arguments.baseline, [Path("old"), Path("older")])
 
     def test_ports(self):
         self.assertEqual(stream_bench.url_port("https://host"), 443)

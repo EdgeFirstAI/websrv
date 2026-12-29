@@ -18,7 +18,7 @@ use futures::{Sink, SinkExt, Stream, StreamExt};
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,7 +33,7 @@ use yawc::{
     frame::{Frame, OpCode},
     IncomingUpgrade, Options,
 };
-use zenoh::bytes::Encoding;
+use zenoh::bytes::{Encoding, ZBytes};
 
 /// Timeout for sending a single WebSocket frame to a client.
 /// If a client isn't reading within this window, the connection is dropped.
@@ -42,6 +42,15 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Interval between server-initiated WebSocket ping frames.
 /// Detects dead connections when no data is flowing.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Longest text message from a client that is read, in bytes.
+const MAX_CLIENT_TEXT: usize = 256;
+
+/// Most pings answered on a connection within [`PONG_WINDOW`].
+const MAX_PONGS: usize = 4;
+
+/// Length of time over which [`MAX_PONGS`] applies.
+const PONG_WINDOW: Duration = Duration::from_secs(1);
 
 /// Messages held for a receiver that has not taken them yet.
 const QUEUE_LENGTH: usize = 64;
@@ -67,13 +76,20 @@ pub enum Broadcast {
     Text(String),
 }
 
-/// A point cloud and when it was taken and received.
+/// A point cloud on its way to the viewers.
 #[derive(Clone)]
 struct Scan {
     /// CDR `sensor_msgs/msg/PointCloud2`.
     data: Bytes,
-    /// `header.stamp` of the cloud, or `None` if its header cannot be read.
-    stamp: Option<Time>,
+    /// `None` if no viewer asked for timing or the header cannot be read.
+    receipt: Option<Receipt>,
+}
+
+/// When a point cloud was taken and received.
+#[derive(Clone, Copy)]
+struct Receipt {
+    /// `header.stamp` of the cloud.
+    stamp: Time,
     /// Time the sample was received, in nanoseconds since the Unix epoch.
     received_ns: u64,
 }
@@ -119,9 +135,13 @@ fn timing_message(stamp: Time, received_ns: u64, written_ns: u64) -> String {
     serde_json::to_string(&message).expect("a struct of integers serializes")
 }
 
-/// Returns the answer to `text`, or `None` if it is not an object with a
-/// number as its only member, `ping`.
+/// Returns the answer to `text`, or `None` if it is longer than
+/// [`MAX_CLIENT_TEXT`] or is not an object with a number as its only member,
+/// `ping`.
 fn answer_ping(text: &[u8], device_ns: u64) -> Option<String> {
+    if text.len() > MAX_CLIENT_TEXT {
+        return None;
+    }
     let message: HashMap<String, &RawValue> = serde_json::from_slice(text).ok()?;
     let ping = message.get("ping").filter(|_| message.len() == 1)?;
     if !ping
@@ -135,6 +155,27 @@ fn answer_ping(text: &[u8], device_ns: u64) -> Option<String> {
         device_ns,
     })
     .ok()
+}
+
+/// When the last pongs of a connection were sent.
+#[derive(Default)]
+struct PongLimit {
+    sent: VecDeque<Instant>,
+}
+
+impl PongLimit {
+    /// Returns whether another pong may be sent at `now`.
+    fn allows(&self, now: Instant) -> bool {
+        self.sent.len() < MAX_PONGS || now.duration_since(self.sent[0]) >= PONG_WINDOW
+    }
+
+    /// Records a pong sent at `now`.
+    fn record(&mut self, now: Instant) {
+        if self.sent.len() == MAX_PONGS {
+            self.sent.pop_front();
+        }
+        self.sent.push_back(now);
+    }
 }
 
 /// Returns true if `encoding` names the schema of a point cloud.
@@ -220,22 +261,31 @@ struct Relay {
     queue: broadcast::Sender<Message>,
     scans: watch::Sender<LatestScans>,
     observer: Mutex<Option<BridgeObserver>>,
+    /// Number of viewers that report timing.
+    timed_viewers: Arc<AtomicUsize>,
+    /// Returns the time in nanoseconds since the Unix epoch.
+    clock: fn() -> u64,
 }
 
 impl Relay {
-    fn new() -> Self {
+    fn new(clock: fn() -> u64) -> Self {
         Self {
             queue: broadcast::Sender::new(QUEUE_LENGTH),
             scans: watch::Sender::default(),
             observer: Mutex::new(None),
+            timed_viewers: Arc::default(),
+            clock,
         }
     }
 
-    /// Returns a viewer of the messages sent from now on.
-    fn viewer(&self) -> Viewer {
+    /// Returns a viewer of the messages sent from now on. With `timing`, every
+    /// point cloud it gets has a [`Receipt`] if its header can be read.
+    fn viewer(&self, timing: bool) -> Viewer {
+        let timing = timing.then(|| TimedViewer::new(&self.timed_viewers));
         let mut latest = self.scans.subscribe();
-        let places = latest
-            .borrow_and_update()
+        let current = latest.borrow_and_update();
+        let queue = self.queue.subscribe();
+        let places = current
             .0
             .iter()
             .map(|latest| Place {
@@ -243,14 +293,16 @@ impl Relay {
                 turn: 0,
             })
             .collect();
+        drop(current);
         Viewer {
-            queue: self.queue.subscribe(),
+            queue,
             scans: WaitingScans {
                 latest,
                 places,
                 turn: 0,
                 skipped: 0,
             },
+            timing,
         }
     }
 
@@ -265,18 +317,28 @@ impl Relay {
         self.observer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records a sighting of the topic and hands `sample` to every viewer.
-    fn forward(&self, sample: &zenoh::sample::Sample) {
-        let received_ns = realtime_ns();
+    /// Records a sighting of the topic and hands a sample to every viewer.
+    fn forward(&self, key: &str, encoding: &Encoding, payload: &ZBytes) {
+        let is_point_cloud = is_point_cloud(encoding);
+        let received_ns = if is_point_cloud {
+            self.time_if_wanted()
+        } else {
+            None
+        };
         if let Some(observer) = self.lock_observer().as_ref() {
             observer.observe();
         }
-        let data = Bytes::from(sample.payload().to_bytes().into_owned());
-        if is_point_cloud(sample.encoding()) {
-            self.send_scan(sample.key_expr().as_str(), data, received_ns);
+        let data = Bytes::from(payload.to_bytes().into_owned());
+        if is_point_cloud {
+            self.send_scan(key, data, received_ns);
         } else {
             self.send(data);
         }
+    }
+
+    /// Returns the current time if a viewer reports timing.
+    fn time_if_wanted(&self) -> Option<u64> {
+        (self.timed_viewers.load(Ordering::Relaxed) > 0).then(self.clock)
     }
 
     /// Queues `data` for every viewer.
@@ -286,33 +348,49 @@ impl Relay {
 
     /// Puts a point cloud of `key` in the key's waiting place at every viewer,
     /// or queues it if [`MAX_SCAN_KEYS`] other keys have the places.
-    fn send_scan(&self, key: &str, data: Bytes, received_ns: u64) {
-        let stamp = Header::from_cdr(&data[..])
-            .ok()
-            .map(|header| header.stamp());
-        let mut scan = Scan {
-            data,
-            stamp,
-            received_ns,
-        };
-        let placed = self.scans.send_if_modified(|LatestScans(latest)| {
+    ///
+    /// `received_ns` is when the cloud was received. If it is `None` and a
+    /// viewer that reports timing has joined, the current time is used.
+    fn send_scan(&self, key: &str, data: Bytes, received_ns: Option<u64>) {
+        self.scans.send_if_modified(|LatestScans(latest)| {
+            let receipt = received_ns
+                .or_else(|| self.time_if_wanted())
+                .and_then(|received_ns| {
+                    let stamp = Header::from_cdr(&data[..]).ok()?.stamp();
+                    Some(Receipt { stamp, received_ns })
+                });
+            let scan = Scan { data, receipt };
             if let Some(latest) = latest.iter_mut().find(|latest| latest.key == key) {
                 latest.sequence += 1;
-                std::mem::swap(&mut latest.scan, &mut scan);
+                latest.scan = scan;
             } else if latest.len() < MAX_SCAN_KEYS {
                 latest.push(LatestScan {
                     key: key.to_string(),
                     sequence: 1,
-                    scan: scan.clone(),
+                    scan,
                 });
             } else {
+                let _ = self.queue.send(Message::Scan(scan));
                 return false;
             }
             true
         });
-        if !placed {
-            let _ = self.queue.send(Message::Scan(scan));
-        }
+    }
+}
+
+/// Counts a viewer that reports timing until it is dropped.
+struct TimedViewer(Arc<AtomicUsize>);
+
+impl TimedViewer {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count.clone())
+    }
+}
+
+impl Drop for TimedViewer {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -323,6 +401,8 @@ struct Viewer {
     queue: broadcast::Receiver<Message>,
     /// The point clouds waiting to be sent.
     scans: WaitingScans,
+    /// Set if the connection reports timing.
+    timing: Option<TimedViewer>,
 }
 
 /// A connection's position in the point clouds of one Zenoh key.
@@ -435,13 +515,15 @@ impl TopicRelays {
     /// The viewer is counted until the returned [`Membership`] is dropped.
     ///
     /// Must be called within a Tokio runtime. `shutdown` ends a relay started
-    /// here, and `observer` records the relay's samples.
+    /// here, `observer` records the relay's samples, and `timing` is as for
+    /// [`Relay::viewer`].
     fn join(
         self: &Arc<Self>,
         topic: &str,
         session: &zenoh::Session,
         shutdown: Option<CancellationToken>,
         observer: Option<BridgeObserver>,
+        timing: bool,
     ) -> (Viewer, Membership) {
         let mut entries = self.lock();
         let running = entries.get_mut(topic).and_then(|entry| {
@@ -450,7 +532,7 @@ impl TopicRelays {
             Some(relay)
         });
         let relay = running.unwrap_or_else(|| {
-            let relay = Arc::new(Relay::new());
+            let relay = Arc::new(Relay::new(realtime_ns));
             let stop = shutdown.map_or_else(CancellationToken::new, |token| token.child_token());
             entries.insert(
                 topic.to_string(),
@@ -475,7 +557,7 @@ impl TopicRelays {
             topic: topic.to_string(),
             relay: Arc::downgrade(&relay),
         };
-        (relay.viewer(), membership)
+        (relay.viewer(timing), membership)
     }
 }
 
@@ -531,7 +613,11 @@ async fn run_relay(
             }
             sample = subscriber.recv_async() => {
                 match sample {
-                    Ok(sample) => relay.forward(&sample),
+                    Ok(sample) => relay.forward(
+                        sample.key_expr().as_str(),
+                        sample.encoding(),
+                        sample.payload(),
+                    ),
                     Err(e) => {
                         debug!("Subscriber recv error for {}: {}", topic, e);
                         break;
@@ -637,7 +723,7 @@ where
     }
 }
 
-/// Writes a point cloud and, if `timing` is set and its stamp is known, its
+/// Writes a point cloud and, if `timing` is set and it has a receipt, its
 /// timing message. Returns false if a write failed.
 async fn send_scan<S>(sink: &mut S, scan: Scan, timing: bool) -> bool
 where
@@ -646,9 +732,9 @@ where
     if !send_frame(sink, Frame::binary(scan.data)).await {
         return false;
     }
-    match scan.stamp.filter(|_| timing) {
-        Some(stamp) => {
-            let message = timing_message(stamp, scan.received_ns, realtime_ns());
+    match scan.receipt.filter(|_| timing) {
+        Some(Receipt { stamp, received_ns }) => {
+            let message = timing_message(stamp, received_ns, realtime_ns());
             send_frame(sink, Frame::text(message)).await
         }
         None => true,
@@ -697,20 +783,16 @@ fn log_skipped(topic: &str, count: u64, total: u64) {
 /// Forwards the messages of `viewer` to a client until the client leaves, a
 /// write fails or the topic's subscriber ends.
 ///
-/// With `timing`, point clouds are followed by timing messages and pings in
-/// `stream` are answered. Returns how many point clouds were replaced
+/// If the viewer reports timing, point clouds are followed by timing messages
+/// and pings in `stream` are answered. Returns how many point clouds were replaced
 /// before they were sent or were still waiting at the end.
-async fn serve_viewer<S, C>(
-    mut viewer: Viewer,
-    topic: &str,
-    timing: bool,
-    sink: &mut S,
-    stream: &mut C,
-) -> u64
+async fn serve_viewer<S, C>(mut viewer: Viewer, topic: &str, sink: &mut S, stream: &mut C) -> u64
 where
     S: Sink<Frame> + Unpin,
     C: Stream<Item = Frame> + Unpin,
 {
+    let timing = viewer.timing.is_some();
+    let mut pong_limit = PongLimit::default();
     let mut skip_log = SkipLog::new(Instant::now());
     let mut ping_interval =
         tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
@@ -756,7 +838,12 @@ where
                         break;
                     }
                     Some(frame) if timing && frame.opcode() == OpCode::Text => {
+                        let now = Instant::now();
+                        if !pong_limit.allows(now) {
+                            continue;
+                        }
                         if let Some(pong) = answer_ping(frame.payload(), realtime_ns()) {
+                            pong_limit.record(now);
                             if !send_frame(sink, Frame::text(pong)).await { break; }
                         }
                     }
@@ -792,7 +879,8 @@ where
 ///
 /// With `?timing=true`, each point cloud is followed by a text message with
 /// its stamp and the times it was received and written, and a `ping` text
-/// message is answered with a `pong` that carries the device's time.
+/// message is answered with a `pong` that carries the device's time. Text
+/// over 256 bytes is ignored, and so are pings beyond four a second.
 pub async fn websocket_handler<T: WebSocketContext>(
     ws: IncomingUpgrade,
     State(ctx): State<Arc<T>>,
@@ -832,6 +920,7 @@ pub async fn websocket_handler<T: WebSocketContext>(
         ctx.zenoh_session(),
         ctx.shutdown_token(),
         ctx.bridge_observer(&topic),
+        params.timing,
     );
 
     tokio::spawn(async move {
@@ -844,7 +933,7 @@ pub async fn websocket_handler<T: WebSocketContext>(
             }
         };
         let (mut sink, mut stream) = ws.split();
-        serve_viewer(viewer, &topic, params.timing, &mut sink, &mut stream).await;
+        serve_viewer(viewer, &topic, &mut sink, &mut stream).await;
     });
 
     response.into_response()
@@ -924,6 +1013,7 @@ mod tests {
     use crate::topics::{LivenessConfig, TopicLiveness};
     use futures::channel::mpsc;
     use futures::future::{BoxFuture, FutureExt};
+    use std::cell::Cell;
 
     #[test]
     fn test_websocket_message_serialization() {
@@ -996,7 +1086,7 @@ mod tests {
     struct Client {
         frames: mpsc::Receiver<Frame>,
         /// Ends the connection when dropped.
-        _to_server: mpsc::UnboundedSender<Frame>,
+        to_server: mpsc::UnboundedSender<Frame>,
     }
 
     impl Client {
@@ -1008,15 +1098,11 @@ mod tests {
 
     /// Returns a client and the future that serves it as a viewer of `relay`.
     fn connect(relay: &Relay, timing: bool) -> (Client, BoxFuture<'static, u64>) {
-        let viewer = relay.viewer();
+        let viewer = relay.viewer(timing);
         let (mut sink, frames) = mpsc::channel(0);
         let (to_server, mut stream) = mpsc::unbounded();
-        let serving =
-            async move { serve_viewer(viewer, "test", timing, &mut sink, &mut stream).await };
-        let client = Client {
-            frames,
-            _to_server: to_server,
-        };
+        let serving = async move { serve_viewer(viewer, "test", &mut sink, &mut stream).await };
+        let client = Client { frames, to_server };
         (client, serving.boxed())
     }
 
@@ -1042,30 +1128,30 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_that_resumes_gets_the_newest_scan_next() {
-        let relay = Relay::new();
+        let relay = Relay::new(|| 0);
         let (mut client, mut serving) = connect(&relay, false);
-        relay.send_scan(KEY, cloud(1), 0);
+        relay.send_scan(KEY, cloud(1), Some(0));
         run(&mut serving).await;
         for sec in 2..=9 {
-            relay.send_scan(KEY, cloud(sec), 0);
+            relay.send_scan(KEY, cloud(sec), Some(0));
             run(&mut serving).await;
         }
         let frames = read_all(&mut client, &mut serving).await;
         assert_eq!(payloads(&frames), [cloud(1), cloud(9)]);
 
-        relay.send_scan(KEY, cloud(10), 0);
+        relay.send_scan(KEY, cloud(10), Some(0));
         let frames = read_all(&mut client, &mut serving).await;
         assert_eq!(payloads(&frames), [cloud(10)]);
     }
 
     #[tokio::test]
     async fn a_skipped_scan_gets_no_timing() {
-        let relay = Relay::new();
+        let relay = Relay::new(|| 0);
         let (mut client, mut serving) = connect(&relay, true);
-        relay.send_scan(KEY, cloud(1), 11);
+        relay.send_scan(KEY, cloud(1), Some(11));
         run(&mut serving).await;
-        relay.send_scan(KEY, cloud(2), 12);
-        relay.send_scan(KEY, cloud(3), 13);
+        relay.send_scan(KEY, cloud(2), Some(12));
+        relay.send_scan(KEY, cloud(3), Some(13));
         let frames = read_all(&mut client, &mut serving).await;
         assert_eq!(frames.len(), 4);
         for (pair, (sec, received_ns)) in frames.chunks(2).zip([(1, 11), (3, 13)]) {
@@ -1080,21 +1166,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_scan_without_a_readable_stamp_is_replaced_like_any_other() {
-        let relay = Relay::new();
+        let relay = Relay::new(|| 0);
         let (mut client, mut serving) = connect(&relay, true);
-        relay.send_scan(KEY, Bytes::from_static(b"old"), 0);
-        relay.send_scan(KEY, Bytes::from_static(b"new"), 0);
+        relay.send_scan(KEY, Bytes::from_static(b"old"), Some(0));
+        relay.send_scan(KEY, Bytes::from_static(b"new"), Some(0));
         let frames = read_all(&mut client, &mut serving).await;
         assert_eq!(payloads(&frames), ["new"]);
     }
 
     #[tokio::test]
     async fn a_stalled_viewer_does_not_delay_another() {
-        let relay = Relay::new();
+        let relay = Relay::new(|| 0);
         let (mut stalled, mut stalled_serving) = connect(&relay, false);
         let (mut reading, mut reading_serving) = connect(&relay, false);
         for sec in 1..=5 {
-            relay.send_scan(KEY, cloud(sec), 0);
+            relay.send_scan(KEY, cloud(sec), Some(0));
             run(&mut stalled_serving).await;
             let frames = read_all(&mut reading, &mut reading_serving).await;
             assert_eq!(payloads(&frames), [cloud(sec)]);
@@ -1105,12 +1191,12 @@ mod tests {
 
     #[tokio::test]
     async fn viewers_share_the_payload() {
-        let relay = Relay::new();
+        let relay = Relay::new(|| 0);
         let (mut a, mut a_serving) = connect(&relay, false);
         let (mut b, mut b_serving) = connect(&relay, false);
         let scan = cloud(1);
         let video = Bytes::from_static(b"frame");
-        relay.send_scan(KEY, scan.clone(), 0);
+        relay.send_scan(KEY, scan.clone(), Some(0));
         relay.send(video.clone());
         for (client, serving) in [(&mut a, &mut a_serving), (&mut b, &mut b_serving)] {
             let mut sent: Vec<_> = payloads(&read_all(client, serving).await)
@@ -1126,7 +1212,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_that_resumes_gets_every_queued_message_in_order() {
-        let relay = Relay::new();
+        let relay = Relay::new(|| 0);
         let (mut client, mut serving) = connect(&relay, false);
         let messages: Vec<_> = (0..=QUEUE_LENGTH as u32)
             .map(|i| Bytes::copy_from_slice(&i.to_le_bytes()))
@@ -1142,11 +1228,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_waiting_scan_is_sent_before_the_connection_closes() {
-        let relay = Relay::new();
+        let relay = Relay::new(|| 0);
         let (mut client, mut serving) = connect(&relay, false);
-        relay.send_scan(KEY, cloud(1), 0);
+        relay.send_scan(KEY, cloud(1), Some(0));
         run(&mut serving).await;
-        relay.send_scan(KEY, cloud(2), 0);
+        relay.send_scan(KEY, cloud(2), Some(0));
         drop(relay);
         for sec in [1, 2] {
             assert_eq!(client.read().unwrap().payload(), &cloud(sec));
@@ -1158,13 +1244,80 @@ mod tests {
         assert!(futures::poll!(serving.as_mut()).is_ready());
     }
 
+    thread_local! {
+        static CLOCK_READS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Returns how many times it has been called on this thread.
+    fn counting_clock() -> u64 {
+        CLOCK_READS.set(CLOCK_READS.get() + 1);
+        CLOCK_READS.get()
+    }
+
+    #[test]
+    fn the_clock_is_read_once_for_a_scan_and_only_for_viewers_with_timing() {
+        let relay = Relay::new(counting_clock);
+        let schema = Encoding::APPLICATION_CDR.with_schema(POINT_CLOUD_SCHEMA);
+        let forward = |sec| relay.forward(KEY, &schema, &ZBytes::from(cloud(sec).to_vec()));
+
+        let mut untimed = relay.viewer(false);
+        forward(1);
+        assert_eq!(CLOCK_READS.get(), 0);
+        assert!(untimed.scans.take().unwrap().receipt.is_none());
+
+        let mut timed = [relay.viewer(true), relay.viewer(true)];
+        forward(2);
+        assert_eq!(CLOCK_READS.get(), 1);
+        for viewer in &mut timed {
+            let receipt = viewer.scans.take().unwrap().receipt.unwrap();
+            assert_eq!((receipt.stamp.sec, receipt.received_ns), (2, 1));
+        }
+        relay.forward(KEY, &Encoding::default(), &ZBytes::from(b"other"));
+        assert_eq!(CLOCK_READS.get(), 1);
+
+        drop(timed);
+        forward(3);
+        assert_eq!(CLOCK_READS.get(), 1);
+    }
+
+    #[test]
+    fn a_scan_on_its_way_when_a_viewer_with_timing_joins_has_a_receipt() {
+        let relay = Relay::new(counting_clock);
+        let received_ns = relay.time_if_wanted();
+        assert!(received_ns.is_none());
+        let mut viewer = relay.viewer(true);
+        relay.send_scan(KEY, cloud(1), received_ns);
+        assert!(viewer.scans.take().unwrap().receipt.is_some());
+        assert_eq!(CLOCK_READS.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn text_that_is_not_a_ping_does_not_count_against_the_ping_limit() {
+        let relay = Relay::new(|| 0);
+        let (mut client, mut serving) = connect(&relay, true);
+        let send = |text: String| client.to_server.unbounded_send(Frame::text(text)).unwrap();
+        for i in 0..3 * MAX_PONGS {
+            send(format!(r#"{{"other":{i}}}"#));
+        }
+        for i in 0..=MAX_PONGS {
+            send(format!(r#"{{"ping":{i}}}"#));
+        }
+        let frames = read_all(&mut client, &mut serving).await;
+        let pongs: Vec<_> = frames
+            .iter()
+            .map(|frame| serde_json::from_slice::<serde_json::Value>(frame.payload()).unwrap())
+            .map(|message| message["pong"].as_u64().unwrap())
+            .collect();
+        assert_eq!(pongs, (0..MAX_PONGS as u64).collect::<Vec<_>>());
+    }
+
     #[tokio::test]
     async fn only_the_viewer_with_timing_gets_timing() {
-        let relay = Relay::new();
+        let relay = Relay::new(|| 0);
         let (mut timed, mut timed_serving) = connect(&relay, true);
         let (mut untimed, mut untimed_serving) = connect(&relay, false);
         for sec in 1..=3 {
-            relay.send_scan(KEY, cloud(sec), 0);
+            relay.send_scan(KEY, cloud(sec), Some(0));
             let frames = read_all(&mut untimed, &mut untimed_serving).await;
             assert_eq!(payloads(&frames), [cloud(sec)]);
             let frames = read_all(&mut timed, &mut timed_serving).await;
@@ -1176,12 +1329,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn scans_that_arrive_during_the_last_write_are_counted() {
-        let relay = Relay::new();
+        let relay = Relay::new(|| 0);
         let (_client, mut serving) = connect(&relay, false);
-        relay.send_scan(KEY, cloud(1), 0);
+        relay.send_scan(KEY, cloud(1), Some(0));
         run(&mut serving).await;
         for sec in 2..=50 {
-            relay.send_scan(KEY, cloud(sec), 0);
+            relay.send_scan(KEY, cloud(sec), Some(0));
         }
         let start = tokio::time::Instant::now();
         assert_eq!(serving.await, 49);
@@ -1190,13 +1343,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_scan_does_not_replace_one_of_another_key() {
-        let relay = Relay::new();
+        let relay = Relay::new(|| 0);
         let (mut client, mut serving) = connect(&relay, false);
-        relay.send_scan("lidar/points", cloud(1), 0);
+        relay.send_scan("lidar/points", cloud(1), Some(0));
         run(&mut serving).await;
-        relay.send_scan("lidar/clusters", cloud(100), 0);
-        relay.send_scan("lidar/points", cloud(2), 0);
-        relay.send_scan("lidar/points", cloud(3), 0);
+        relay.send_scan("lidar/clusters", cloud(100), Some(0));
+        relay.send_scan("lidar/points", cloud(2), Some(0));
+        relay.send_scan("lidar/points", cloud(3), Some(0));
         let frames = read_all(&mut client, &mut serving).await;
         assert_eq!(payloads(&frames), [cloud(1), cloud(100), cloud(3)]);
         drop(client);
@@ -1205,12 +1358,12 @@ mod tests {
 
     #[test]
     fn keys_with_waiting_scans_take_turns() {
-        let relay = Relay::new();
-        let mut viewer = relay.viewer();
+        let relay = Relay::new(|| 0);
+        let mut viewer = relay.viewer(false);
         let mut taken = Vec::new();
         for sec in 0..6 {
-            relay.send_scan("a", cloud(sec), 0);
-            relay.send_scan("b", cloud(100 + sec), 0);
+            relay.send_scan("a", cloud(sec), Some(0));
+            relay.send_scan("b", cloud(100 + sec), Some(0));
             taken.push(viewer.scans.take().unwrap().data);
         }
         let expected = [0, 101, 2, 103, 4, 105].map(cloud);
@@ -1219,13 +1372,13 @@ mod tests {
 
     #[tokio::test]
     async fn scans_of_keys_without_a_waiting_place_are_queued() {
-        let relay = Relay::new();
+        let relay = Relay::new(|| 0);
         let (mut client, mut serving) = connect(&relay, true);
         let last = MAX_SCAN_KEYS as i32 + 1;
         for sec in 1..=last {
-            relay.send_scan(&format!("cloud/{sec}"), cloud(sec), 0);
+            relay.send_scan(&format!("cloud/{sec}"), cloud(sec), Some(0));
         }
-        relay.send_scan(&format!("cloud/{last}"), cloud(last + 1), 0);
+        relay.send_scan(&format!("cloud/{last}"), cloud(last + 1), Some(0));
         let frames = read_all(&mut client, &mut serving).await;
         assert!(frames
             .chunks(2)
@@ -1239,21 +1392,21 @@ mod tests {
 
     #[test]
     fn a_viewer_counts_the_scans_it_skipped() {
-        let relay = Relay::new();
-        relay.send_scan(KEY, cloud(1), 0);
-        let mut viewer = relay.viewer();
+        let relay = Relay::new(|| 0);
+        relay.send_scan(KEY, cloud(1), Some(0));
+        let mut viewer = relay.viewer(false);
         assert!(viewer.scans.take().is_none());
         for sec in 2..=5 {
-            relay.send_scan(KEY, cloud(sec), 0);
+            relay.send_scan(KEY, cloud(sec), Some(0));
         }
         assert_eq!(viewer.scans.take().unwrap().data, cloud(5));
         assert_eq!(viewer.scans.skipped, 3);
-        relay.send_scan(KEY, cloud(6), 0);
+        relay.send_scan(KEY, cloud(6), Some(0));
         assert_eq!(viewer.scans.take().unwrap().data, cloud(6));
         assert_eq!(viewer.scans.skipped, 3);
         assert!(viewer.scans.take().is_none());
-        relay.send_scan(KEY, cloud(7), 0);
-        relay.send_scan(KEY, cloud(8), 0);
+        relay.send_scan(KEY, cloud(7), Some(0));
+        relay.send_scan(KEY, cloud(8), Some(0));
         assert_eq!(viewer.scans.finish(), 5);
     }
 
@@ -1337,8 +1490,9 @@ mod tests {
         let session = local_session().await;
         let publisher = session.declare_publisher("test/shared").await.unwrap();
         let relays = Arc::new(TopicRelays::new());
-        let (mut first, first_membership) = relays.join("test/shared", &session, None, None);
-        let (mut second, second_membership) = relays.join("test/shared", &session, None, None);
+        let (mut first, first_membership) = relays.join("test/shared", &session, None, None, false);
+        let (mut second, second_membership) =
+            relays.join("test/shared", &session, None, None, false);
         receive(&session, "test/shared", &mut first).await;
         receive(&session, "test/shared", &mut second).await;
         assert_eq!(relays.active_subscribers(), 1);
@@ -1363,8 +1517,9 @@ mod tests {
         let relays = Arc::new(TopicRelays::new());
         let liveness = TopicLiveness::new(&[TOPIC], LivenessConfig::default());
         let sightings = liveness.bridge(TOPIC).unwrap();
-        let (mut first, _first) = relays.join(TOPIC, &session, None, liveness.bridge(TOPIC));
-        let (mut second, _second) = relays.join(TOPIC, &session, None, liveness.bridge(TOPIC));
+        let (mut first, _first) = relays.join(TOPIC, &session, None, liveness.bridge(TOPIC), false);
+        let (mut second, _second) =
+            relays.join(TOPIC, &session, None, liveness.bridge(TOPIC), false);
         wait_until("the subscriber", || relays.active_subscribers() == 1).await;
         for i in 0..SAMPLES {
             session.put(TOPIC, vec![i]).await.unwrap();
@@ -1384,7 +1539,7 @@ mod tests {
     async fn a_wildcard_keeps_the_newest_scan_of_each_topic() {
         let session = local_session().await;
         let relays = Arc::new(TopicRelays::new());
-        let (mut viewer, _membership) = relays.join("lidar/*", &session, None, None);
+        let (mut viewer, _membership) = relays.join("lidar/*", &session, None, None, false);
         wait_until("the subscriber", || relays.active_subscribers() == 1).await;
         for (key, sec) in [("clusters", 100), ("points", 1), ("points", 2)] {
             session
@@ -1405,11 +1560,12 @@ mod tests {
     async fn a_viewer_that_joins_as_the_last_one_leaves_gets_data() {
         let session = local_session().await;
         let relays = Arc::new(TopicRelays::new());
-        let (mut viewer, mut membership) = relays.join("test/handover", &session, None, None);
+        let (mut viewer, mut membership) =
+            relays.join("test/handover", &session, None, None, false);
         for _ in 0..20 {
             receive(&session, "test/handover", &mut viewer).await;
             drop(membership);
-            (viewer, membership) = relays.join("test/handover", &session, None, None);
+            (viewer, membership) = relays.join("test/handover", &session, None, None, false);
         }
         receive(&session, "test/handover", &mut viewer).await;
         wait_until("one subscriber", || relays.active_subscribers() == 1).await;
@@ -1423,7 +1579,7 @@ mod tests {
         let relays = Arc::new(TopicRelays::new());
         let shutdown = CancellationToken::new();
         let (mut old, old_membership) =
-            relays.join("test/ended", &session, Some(shutdown.clone()), None);
+            relays.join("test/ended", &session, Some(shutdown.clone()), None, false);
         receive(&session, "test/ended", &mut old).await;
         shutdown.cancel();
         while !matches!(
@@ -1431,7 +1587,7 @@ mod tests {
             Err(broadcast::error::RecvError::Closed)
         ) {}
 
-        let (mut new, new_membership) = relays.join("test/ended", &session, None, None);
+        let (mut new, new_membership) = relays.join("test/ended", &session, None, None, false);
         drop(old_membership);
         receive(&session, "test/ended", &mut new).await;
         assert_eq!(relays.active_subscribers(), 1);
@@ -1455,7 +1611,7 @@ mod tests {
                     for round in 0..ROUNDS {
                         start.wait().await;
                         let (mut viewer, membership) =
-                            relays.join("test/race", &session, None, None);
+                            relays.join("test/race", &session, None, None, false);
                         if (i + round) % 4 == 0 {
                             receive(&session, "test/race", &mut viewer).await;
                         }

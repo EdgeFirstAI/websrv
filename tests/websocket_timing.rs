@@ -3,6 +3,7 @@
 
 //! Tests of the timing, ping and pong messages of topic connections.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,6 +16,7 @@ use edgefirst_websrv::websocket::{
 };
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -52,6 +54,33 @@ impl WebSocketContext for TestContext {
     }
 }
 
+/// Serves the topic route on a free loopback port. Returns its address and the
+/// session it subscribes with.
+async fn serve() -> (SocketAddr, zenoh::Session) {
+    let mut config = zenoh::Config::default();
+    config
+        .insert_json5("scouting/multicast/enabled", "false")
+        .unwrap();
+    config
+        .insert_json5("listen/endpoints", r#"["tcp/127.0.0.1:0"]"#)
+        .unwrap();
+    let session = zenoh::open(config).await.expect("Failed to open Zenoh");
+
+    let app = Router::new()
+        .route("/api/rt/{*topic}", get(websocket_handler::<TestContext>))
+        .with_state(Arc::new(TestContext {
+            err_stream: Arc::new(MessageStream::new()),
+            zenoh_session: session.clone(),
+            topic_relays: Arc::new(TopicRelays::new()),
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (addr, session)
+}
+
 /// A topic connection to a server and the session that publishes to it.
 struct Connection {
     session: zenoh::Session,
@@ -59,31 +88,10 @@ struct Connection {
 }
 
 impl Connection {
-    /// Serves the topic route on a free loopback port, connects to
-    /// `topic_and_query` and returns once samples of the topic arrive.
+    /// Connects to `topic_and_query` on a new server and returns once samples
+    /// of the topic arrive.
     async fn open(topic_and_query: &str) -> Self {
-        let mut config = zenoh::Config::default();
-        config
-            .insert_json5("scouting/multicast/enabled", "false")
-            .unwrap();
-        config
-            .insert_json5("listen/endpoints", r#"["tcp/127.0.0.1:0"]"#)
-            .unwrap();
-        let session = zenoh::open(config).await.expect("Failed to open Zenoh");
-
-        let app = Router::new()
-            .route("/api/rt/{*topic}", get(websocket_handler::<TestContext>))
-            .with_state(Arc::new(TestContext {
-                err_stream: Arc::new(MessageStream::new()),
-                zenoh_session: session.clone(),
-                topic_relays: Arc::new(TopicRelays::new()),
-            }));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
+        let (addr, session) = serve().await;
         let url = format!("ws://{addr}/api/rt/{topic_and_query}");
         let (ws, _) = tokio_tungstenite::connect_async(&url)
             .await
@@ -157,21 +165,25 @@ fn now_ns() -> u64 {
 }
 
 fn scan(sec: i32, nanosec: u32) -> Vec<u8> {
+    scan_of(100, sec, nanosec)
+}
+
+fn scan_of(points: u32, sec: i32, nanosec: u32) -> Vec<u8> {
     let fields = [PointFieldView {
         name: "x",
         offset: 0,
         datatype: 7,
         count: 1,
     }];
-    let data = [0u8; 400];
+    let data = vec![0u8; points as usize * 4];
     PointCloud2::builder()
         .stamp(Time { sec, nanosec })
         .frame_id("lidar")
         .height(1)
-        .width(100)
+        .width(points)
         .fields(&fields)
         .point_step(4)
-        .row_step(400)
+        .row_step(points * 4)
         .data(&data)
         .is_dense(true)
         .build()
@@ -300,4 +312,133 @@ async fn a_topic_that_is_not_a_cloud_gets_a_pong_and_no_timing() {
     connection.assert_quiet().await;
     connection.send_text(r#"{"ping":7.25}"#).await;
     assert_eq!(connection.next_json().await["pong"], 7.25);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_text_message_over_256_bytes_gets_no_answer() {
+    let mut connection = Connection::open("test/scan/?timing=true").await;
+    let ping = |length: usize| format!("{:<length$}", r#"{"ping":3}"#);
+    connection.send_text(&ping(257)).await;
+    connection.assert_quiet().await;
+    connection.send_text(&ping(256)).await;
+    assert_eq!(connection.next_json().await["pong"], 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_most_four_pings_a_second_are_answered() {
+    let mut connection = Connection::open("test/scan/?timing=true").await;
+    for value in 0..20 {
+        connection
+            .send_text(&format!(r#"{{"ping":{value}}}"#))
+            .await;
+    }
+    for value in 0..4 {
+        assert_eq!(connection.next_json().await["pong"], value);
+    }
+    connection.assert_quiet().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    connection.send_text(r#"{"ping":20}"#).await;
+    assert_eq!(connection.next_json().await["pong"], 20);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_big_endian_cloud_is_sent_unchanged_without_timing() {
+    let mut connection = Connection::open("test/scan/?timing=true").await;
+    let mut payload = scan(1_798_578_000, 5);
+    payload[1] = 0;
+    connection.publish(SCAN_TOPIC, &payload, CLOUD_SCHEMA).await;
+    assert_eq!(connection.next().await, Message::binary(payload));
+    connection.assert_quiet().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_skipped_on_a_slow_connection_has_no_timing() {
+    const SCANS: i32 = 200;
+    let mut connection = Connection::open("test/scan/?compress=false&timing=true").await;
+    for sec in 0..SCANS {
+        let payload = scan_of(100_000, sec, 0);
+        connection.publish(SCAN_TOPIC, &payload, CLOUD_SCHEMA).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let mut sent = Vec::new();
+    while sent.last() != Some(&(SCANS - 1)) {
+        let Message::Binary(payload) = connection.next().await else {
+            panic!("expected a scan");
+        };
+        let sec = i32::from_le_bytes(payload[4..8].try_into().unwrap());
+        assert_eq!(connection.next_json().await["timing"]["sec"], sec);
+        sent.push(sec);
+    }
+    assert!(sent.is_sorted_by(|a, b| a < b));
+    assert!(sent.len() < SCANS as usize, "no scan was skipped");
+    connection.assert_quiet().await;
+}
+
+/// Opens `path` with permessage-deflate offered and publishes `payloads` to
+/// `topic` one by one. Returns the response head and the bytes received after
+/// each payload, at most as many as an uncompressed frame of it takes.
+async fn raw_exchange(path: &str, topic: &str, payloads: &[Vec<u8>]) -> (String, Vec<u8>) {
+    let (addr, session) = serve().await;
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(socket.read_u8().await.unwrap());
+    }
+
+    let publisher = session.declare_publisher(topic.to_owned()).await.unwrap();
+    tokio::time::timeout(RECEIVE_TIMEOUT, async {
+        while !publisher.matching_status().await.unwrap().matching() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the topic was never subscribed to");
+    let mut received = Vec::new();
+    for payload in payloads {
+        publisher
+            .put(payload.clone())
+            .encoding(Encoding::APPLICATION_CDR.with_schema(CLOUD_SCHEMA))
+            .await
+            .unwrap();
+        let mut frame = vec![0; payload.len() + 4];
+        let mut length = 0;
+        while length < frame.len() {
+            match tokio::time::timeout(QUIET_PERIOD, socket.read(&mut frame[length..])).await {
+                Ok(Ok(count)) if count > 0 => length += count,
+                _ => break,
+            }
+        }
+        received.extend_from_slice(&frame[..length]);
+    }
+    (String::from_utf8(head).unwrap().to_lowercase(), received)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lidar_topic_is_sent_uncompressed_when_compression_is_offered() {
+    let payloads = [scan(1, 0), scan(2, 0)];
+    let (head, received) = raw_exchange("/api/rt/test/lidar/", "test/lidar", &payloads).await;
+    assert!(!head.contains("sec-websocket-extensions"), "{head}");
+    let mut expected = Vec::new();
+    for payload in &payloads {
+        expected.extend([0x82, 126]);
+        expected.extend((payload.len() as u16).to_be_bytes());
+        expected.extend(payload);
+    }
+    assert_eq!(received, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_topic_is_compressed_when_compression_is_offered() {
+    let payload = scan(1, 0);
+    let length = payload.len();
+    let (head, received) = raw_exchange("/api/rt/test/scan/", SCAN_TOPIC, &[payload]).await;
+    assert!(head.contains("permessage-deflate"), "{head}");
+    assert_eq!(received[0], 0xC2);
+    assert!(received.len() < length);
 }

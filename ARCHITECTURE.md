@@ -219,10 +219,11 @@ A connection to `/api/rt/<topic>` opened with `?timing=true` also carries text m
 - A point cloud is a sample whose Zenoh encoding names the schema `sensor_msgs/msg/PointCloud2`. Other topics get pongs and no timing. A cloud whose header cannot be read is forwarded without timing.
 - `sec` and `nanosec` are the cloud's `header.stamp`. `received_ns` is when the sample came from Zenoh, the same for every connection to the topic, and `written_ns` when the write of its binary message returned, never before `received_ns`. A cloud that the connection skipped gets no timing.
 - `received_ns`, `written_ns` and `device_ns` are `CLOCK_REALTIME` in nanoseconds since the Unix epoch, the clock the services stamp with.
-- A client message that is not an object with a number as its only member, `ping`, gets no answer.
+- A client message that is not an object with a number as its only member, `ping`, gets no answer, and neither does one longer than 256 bytes.
+- At most 4 pings a second are answered on a connection. The rest are ignored.
 - The client finds the offset between its clock and the device's from the ping's round trip.
 
-The relay reads the stamp and `received_ns` of each cloud once. The connection's task writes the payload and then the timing message.
+The relay reads the clock and the stamp once for each cloud, and only while at least one of its connections has `timing=true`. The connection's task writes the payload and then the timing message.
 
 `tools/stream-bench/` uses these messages to measure a cloud's trip from websrv to the screen.
 

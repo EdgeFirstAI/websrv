@@ -22,7 +22,8 @@ import topics
 from browser import PageError, Viewer, find_chrome
 from report import render
 
-RESULT_VERSION = 1
+RESULT_VERSION = 2
+PAGE_REPORT_VERSION = 1
 OFFSET_INTERVAL_S = 20
 PAGES = {
     "none": None,
@@ -47,6 +48,11 @@ def parse_arguments(argv=None):
     run.add_argument("--network", required=True, help="for example wired, wifi or poor")
     run.add_argument("--browser", required=True, help="name of the computer that shows the page")
     run.add_argument("--model", required=True, help="where the vision model runs: npu or ara240")
+    run.add_argument(
+        "--scan-rate",
+        type=float,
+        help="scans a second from the LiDAR; needed for poor (default: from the scans that arrive)",
+    )
     run.add_argument("--note", default="", help="kept in the results")
     run.add_argument("--warmup", type=float, default=60, help="seconds (default: 60)")
     run.add_argument("--duration", type=float, default=120, help="seconds (default: 120)")
@@ -74,6 +80,13 @@ def parse_arguments(argv=None):
 
     report = commands.add_parser("report", help="write tables from result files")
     report.add_argument("results", nargs="+", type=Path, help="result files or directories")
+    report.add_argument(
+        "--baseline",
+        nargs="+",
+        type=Path,
+        default=[],
+        help="earlier result files or directories to compare websrv's CPU with",
+    )
 
     arguments = parser.parse_args(argv)
     if arguments.command == "run":
@@ -83,6 +96,10 @@ def parse_arguments(argv=None):
             arguments.page, arguments.page_path = "none", None
         if arguments.viewers < 0 or arguments.repeats < 1:
             parser.error("--viewers must not be negative and --repeats must be at least 1")
+        if arguments.scan_rate is not None and arguments.scan_rate <= 0:
+            parser.error("--scan-rate must be positive")
+        if arguments.network == "poor" and arguments.viewers and not arguments.scan_rate:
+            parser.error("--network poor needs --scan-rate")
         if arguments.duration <= 0 or arguments.warmup < 0 or arguments.interval <= 0:
             parser.error("--duration and --interval must be positive and --warmup not negative")
         if arguments.interval > arguments.duration:
@@ -118,8 +135,10 @@ def page_for(arguments):
 
 
 def check_page(page, report, started_ms):
-    """Raises PageError unless `report` covers the topic of `page`, has the
-    scans it needs, and started at `started_ms`."""
+    """Raises PageError unless `report` is of the known version, covers the
+    topic of `page`, has the scans it needs, and started at `started_ms`."""
+    if report.get("version") != PAGE_REPORT_VERSION:
+        raise PageError(f"the page's report has the unknown version {report.get('version')}")
     if page["topic"] and report["topic"] != page["topic"]:
         raise PageError(f"the page showed {report['topic']}, not {page['topic']}")
     if report["startedMs"] != started_ms:
@@ -174,6 +193,7 @@ async def run_once(arguments, device, versions, repeat):
     """Measures one repeat and returns its result."""
     page = page_for(arguments)
     started = datetime.datetime.now().astimezone()
+    rules = await device_module.traffic_rules()
     profiles = arguments.out / "profiles"
     profiles.mkdir(parents=True, exist_ok=True)
     chrome = (arguments.chrome or find_chrome()) if page else None
@@ -196,8 +216,9 @@ async def run_once(arguments, device, versions, repeat):
         )
         lagged = await device.lagged_messages(since_s)
 
+    period = 1000 / arguments.scan_rate if arguments.scan_rate else None
     summaries = [
-        analysis.summarize_page(report, taken, ended_ms)
+        analysis.summarize_page(report, taken, ended_ms, period)
         for (report, ended_ms), taken in zip(pages, offsets)
     ]
     seen = {(scan["sec"], scan["nanosec"]) for report, _ in pages for scan in report["scans"]}
@@ -214,10 +235,15 @@ async def run_once(arguments, device, versions, repeat):
             "model": arguments.model,
             "duration_s": arguments.duration,
         },
+        "scan_rate_hz": arguments.scan_rate,
         "note": arguments.note,
         "headless": arguments.headless,
         "url": arguments.url,
-        "client": {"system": platform.platform(), "browser": browser},
+        "client": {
+            "system": platform.platform(),
+            "browser": browser,
+            "traffic_rules": rules,
+        },
         "versions": versions,
         "device": device_module.summarize(host, samples, url_port(arguments.url)),
         "lagged_messages": lagged,
@@ -318,7 +344,8 @@ def main(argv=None):
     arguments = parse_arguments(argv)
     try:
         if arguments.command == "report":
-            print(render(load_results(arguments.results)))
+            baseline = load_results(arguments.baseline) if arguments.baseline else []
+            print(render(load_results(arguments.results), baseline))
         else:
             command = {
                 "run": command_run,

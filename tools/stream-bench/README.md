@@ -51,13 +51,19 @@ python tools/stream-bench/stream_bench.py versions --ssh torizon@DEVICE
 
 ## Before a run
 
-1. Decide where the data comes from.
-   - **Live:** the sensors and the whole navigation stack are running.
-   - **Replay:** a recorded drive plays on the device. Stamps must be moved to the present, or the times that start at the stamp mean nothing.
-2. **A recorded drive can move a robot.** Recordings hold `cmd_vel`, `safety_stop` and `planner/goal_pose`. Replay only on a unit that is off the robot, or with the robot bridge stopped.
+1. Start the sensors and the whole navigation stack.
+2. Look up the LiDAR's scan rate, for `--scan-rate`.
 3. Close every other page that shows the device. On the device, `grep -c ':01BB [0-9A-F:]* 01 ' /proc/net/tcp /proc/net/tcp6` must count no connection to the HTTPS port.
 4. Plug the laptop in, turn off power saving, close other programs, and keep the screen on. The browser windows must stay on the screen.
 5. Stop the recorder, unless the run is about it.
+
+### Replay runs are not covered yet
+
+These instructions cover live runs and the stand-in below. They don't say how to replay a recorded drive for a run. **A recorded drive can move a robot:** recordings hold `cmd_vel`, `safety_stop` and `planner/goal_pose`. A replay run will need:
+
+- A replay service that moves the stamps to the present. Without that, the times that start at the stamp mean nothing.
+- A way to hold back the recorded commands, and a unit that is off the robot or has its robot bridge stopped.
+- A recording whose `fusion/lidar` clouds hold `vision_class`, and the exact replay command, written in the report.
 
 ## Run one configuration
 
@@ -65,7 +71,7 @@ python tools/stream-bench/stream_bench.py versions --ssh torizon@DEVICE
 python tools/stream-bench/stream_bench.py run \
   --url https://DEVICE --ssh torizon@DEVICE \
   --source live --page lidar --viewers 1 \
-  --network wired --browser demo-laptop --model npu \
+  --network wired --browser demo-laptop --model npu --scan-rate 10 \
   --out results/2026-12-29
 ```
 
@@ -80,6 +86,7 @@ The tool opens the page in a Chrome window with an empty profile, chooses Vision
 | `--network` | `wired`, `wifi` or `poor`. The tool does not change the network; the name decides which targets apply |
 | `--browser` | A name for the computer |
 | `--model` | `npu` or `ara240` |
+| `--scan-rate` | Scans a second from the LiDAR. `--network poor` needs it. Without it, the tool takes the median gap between the scans that arrived, which is too long when many are missing |
 | `--warmup`, `--duration`, `--repeats` | 60 s, 120 s and 3 unless given |
 | `--rate-topics` | Topics whose rates are measured |
 | `--docroot` | Directory of the web UI on the device, if it is not the usual one. It is only read for the version |
@@ -96,13 +103,15 @@ python tools/stream-bench/stream_bench.py run \
   --out results/2026-12-29
 ```
 
+A page keeps the times of its newest 20 000 scans, which is 33 minutes at 10 scans a second. After a longer run, the report warns that the record was full and counts from the first scan in it.
+
 For memory and heat, make one long run:
 
 ```bash
 python tools/stream-bench/stream_bench.py run \
   --url https://DEVICE --ssh torizon@DEVICE \
   --source live --page lidar --viewers 1 \
-  --network wired --browser demo-laptop --model npu \
+  --network wired --browser demo-laptop --model npu --scan-rate 10 \
   --duration 1800 --repeats 1 --out results/2026-12-29
 ```
 
@@ -127,6 +136,8 @@ sudo tc qdisc del dev "$IF" ingress
 sudo ip link del ifb0
 ```
 
+The report warns when a run that is not named `poor` was made with an ingress rule or a network emulator in place on your computer.
+
 ## Size and rate of topics
 
 ```bash
@@ -142,20 +153,25 @@ python tools/stream-bench/stream_bench.py topics --url https://DEVICE --duration
 python tools/stream-bench/stream_bench.py report results/2026-12-29 > results/2026-12-29/tables.md
 ```
 
+To compare websrv's CPU with an earlier day, name its results too: `report results/NEW --baseline results/OLD`. Without a baseline, that target is `not measured`.
+
 Copy [REPORT-TEMPLATE.md](REPORT-TEMPLATE.md), fill in its first section, and paste the tables in. Keep the result files with the report: they hold every scan and can be read again.
 
 ## Read the results
 
 - **Published to decoded** is measured from the moment websrv received the scan. The time from the LiDAR to websrv, which includes fusion, is `Stamp to received by websrv`.
-- **Scans decoded** is compared with the number of periods of the LiDAR in the run. A scan that fusion left out, that is missing from the recording, or that Zenoh dropped counts as missing. If only such scans are missing, the target is `not decided`.
-- **Page main thread** compares the longest decoding with 8 ms. Browsers report no task under 50 ms, and drawing is not included, so a short decoding is `not decided`. Record a performance profile in the browser's developer tools to decide it.
+- **Scans decoded** is compared with the number of periods of the LiDAR in the run. A scan that fusion left out, that is missing from the recording, or that Zenoh dropped counts as missing. If only such scans are missing, the target is `not decided`. A scan that websrv skipped for every viewer looks the same. Its log counts skipped messages of all topics together, so the report gives that count beside the result and the target stays `not decided`.
+- **websrv CPU for the first viewer** is the increase over the run with no viewer.
+- **Point cloud for each viewer, after decompression** counts the bytes the page was given. When websrv compresses the topic, fewer crossed the network. The report also gives what the device sent on its busiest interface, for all connections together.
+- **Page main thread** compares the longest decoding of all repeats with 8 ms. Browsers report no task under 50 ms, and drawing is not included, so a short decoding is `not decided`. Record a performance profile in the browser's developer tools to decide it.
 - **Clock uncertainty** is half of the shortest round trip between the page and websrv. A latency closer than that to its target is `not decided`.
-- **Scans behind** is how many scans websrv had received and the page had not yet decoded when a new one arrived at websrv.
+- **The clock offset is biased on a slow network.** The page finds the offset with small messages on the connection that carries the scans, so the answer waits behind scans already on their way, while the question does not. The offset then comes out too low by up to the stated uncertainty, and so do the times of everything on the page: latencies and `Scans behind` look better than they are.
+- **Scans behind** is how many scans before it the page had not yet decoded when websrv received a new one. A period of the LiDAR for which no scan arrived counts as a scan. The report gives the largest number of all repeats, and the range it can have. The low end counts only the scans that arrived, with the page's clock as early as its uncertainty allows. The high end counts every period, with the clock as late. The target is `met` if the high end meets it, `missed` if the low end misses it, and otherwise `not decided`.
 - **Browser memory** compares the median of the last quarter of a long run with that of the first, and allows 10% more.
 - Several windows on one computer share its processor, graphics and network. Compare frame times only between runs with the same number of windows.
 - Replay loads the device itself. Compare replay runs with each other, and take the effect on the robot from live runs.
 
-The report starts with warnings when the versions differ between the files, when scans have no timing, when scans seem to arrive before websrv received them, or when a run had no visible window.
+The report starts with warnings when the versions differ between the files, when scans have no timing, when scans seem to arrive before websrv received them, when a page's record of scans was full, when traffic rules were in place, or when a run had no visible window.
 
 ## Try it without a device
 

@@ -50,6 +50,28 @@ TEXT = (
 )
 
 
+class CommandTest(unittest.TestCase):
+    def test_a_login_is_not_read_as_an_option(self):
+        command = device.Device("-oProxyCommand=true").command(["a b"])
+        self.assertLess(command.index("--"), command.index("-oProxyCommand=true"))
+        self.assertEqual(command[-1], "sh -s -- 'a b'")
+
+    def test_without_a_login_the_script_runs_here(self):
+        self.assertEqual(device.Device().command([5]), ["sh", "-s", "--", "5"])
+
+
+class TrafficRulesTest(unittest.TestCase):
+    def test_finds_limits(self):
+        output = (
+            "qdisc noqueue 0: dev lo root refcnt 2\n"
+            "qdisc fq_codel 0: dev eth0 root refcnt 2 limit 10240p\n"
+            "qdisc ingress ffff: dev eth0 parent ffff:fff1 ----------------\n"
+            "qdisc netem 8001: dev ifb0 root refcnt 2 limit 1000 delay 30ms loss 1%\n"
+        )
+        self.assertEqual(device.parse_traffic_rules(output), ["ingress on eth0", "netem on ifb0"])
+        self.assertEqual(device.parse_traffic_rules(""), [])
+
+
 class ParseTest(unittest.TestCase):
     def test_summary(self):
         host, samples = device.parse_samples(TEXT)

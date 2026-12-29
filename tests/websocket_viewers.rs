@@ -203,23 +203,24 @@ fn scan(sec: i32, size: usize) -> Vec<u8> {
         .into_cdr()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_client_that_stops_reading_skips_to_the_newest_scan() {
-    const SCANS: i32 = 20;
+/// Publishes one cloud to each of `keys`, which all match `test/scan`, and
+/// checks that a client of that topic that doesn't read gets the newest one.
+async fn check_a_stalled_client_skips(keys: &[&str]) {
     const SCAN_SIZE: usize = 2 << 20;
     let server = Server::start().await;
     let mut stalled = server.connect("test/scan").await;
     let mut reading = server.connect("test/scan").await;
     assert_eq!(server.ctx.topic_relays.active_subscribers(), 1);
 
-    for sec in 1..=SCANS {
+    let last = keys.len() as i32;
+    for (key, sec) in keys.iter().zip(1..) {
         server
-            .publish("test/scan", &scan(sec, SCAN_SIZE), CLOUD_SCHEMA)
+            .publish(key, &scan(sec, SCAN_SIZE), CLOUD_SCHEMA)
             .await;
         assert_eq!(reading.read_scans(sec).await, [sec]);
     }
 
-    let stamps = stalled.read_scans(SCANS).await;
+    let stamps = stalled.read_scans(last).await;
     assert!(
         stamps.is_sorted_by(|a, b| a < b),
         "out of order: {stamps:?}"
@@ -230,9 +231,41 @@ async fn a_client_that_stops_reading_skips_to_the_newest_scan() {
     );
 
     server
-        .publish("test/scan", &scan(SCANS + 1, 400), CLOUD_SCHEMA)
+        .publish("test/scan", &scan(last + 1, 400), CLOUD_SCHEMA)
         .await;
-    assert_eq!(stalled.read_scans(SCANS + 1).await, [SCANS + 1]);
+    assert_eq!(stalled.read_scans(last + 1).await, [last + 1]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_stops_reading_skips_to_the_newest_scan() {
+    check_a_stalled_client_skips(&["test/scan"; 20]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clouds_published_to_wildcard_keys_replace_each_other() {
+    check_a_stalled_client_skips(&[
+        "test/*",
+        "**",
+        "*/scan",
+        "*/*",
+        "**/scan",
+        "test/**",
+        "t$*/scan",
+        "te$*/scan",
+        "tes$*/scan",
+        "$*t/scan",
+        "$*st/scan",
+        "$*est/scan",
+        "t$*t/scan",
+        "te$*t/scan",
+        "t$*st/scan",
+        "test/scan/**",
+        "test/s$*",
+        "test/sc$*",
+        "test/$*n",
+        "test/$*an",
+    ])
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

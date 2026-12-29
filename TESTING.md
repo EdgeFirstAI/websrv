@@ -224,7 +224,7 @@ python -m unittest discover -s tools/stream-bench/tests -t tools/stream-bench
 
 `tests/fixtures/packed/` holds made-up point clouds and the exact packed message for each. The web UI's decoder is tested with the same files. See its [README](tests/fixtures/packed/README.md) for what each one covers. The files are written by `make.py`, which has its own packing code, so they check the encoder in `src/packed_cloud/` independently.
 
-`cargo test packed_cloud` compares both versions of the encoder with the fixtures, and with each other on random clouds. The NEON version is only built for aarch64. To test it on another computer with QEMU, or to time it on the device, use [`tools/pack-timing/`](tools/pack-timing/README.md).
+`cargo test packed_cloud` compares the encoder with the fixtures. The NEON version is only built for aarch64, where the tests also compare it with the scalar one on random clouds; elsewhere those tests are ignored. To test it on another computer with QEMU, or to time it on the device, use [`tools/pack-timing/`](tools/pack-timing/README.md).
 
 ## Troubleshooting
 

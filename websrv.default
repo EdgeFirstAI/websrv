@@ -74,7 +74,6 @@ CONFIG_DIR="/etc/default"
 # Accepted values: 1 (fastest) to 9 (smallest)
 PACKED_COMPRESSION_LEVEL="1"
 
-# Size of the compressor's window as a power of two bytes. A smaller window
-# takes less memory and fits the CPU's caches better.
+# Size of the compressor's window as a power of two bytes.
 # Accepted values: 9 (512 B) to 15 (32 kB)
 PACKED_COMPRESSION_WINDOW="15"

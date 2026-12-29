@@ -117,6 +117,11 @@ def queue_depths(received, done):
     ]
 
 
+def _first_from(moments):
+    """Returns, for each moment, the earliest of it and those after it."""
+    return list(itertools.accumulate(reversed(moments), min))[::-1]
+
+
 def scans_behind(timed, period=None, late=0, every_period=True, ended=None):
     """Returns, for each scan, how many scans before it the page had neither
     decoded nor passed over when websrv received it.
@@ -146,27 +151,24 @@ def scans_behind(timed, period=None, late=0, every_period=True, ended=None):
         for step in range(1, math.floor((ended - last) / period) + 1):
             received.append(last + step * period)
             decoded.append(math.inf)
-    passed = list(itertools.accumulate(reversed(decoded), min))[::-1]
-    return queue_depths(received, passed)
+    return queue_depths(received, _first_from(decoded))
 
 
 def scans_unconfirmed(timed, late=0):
     """Returns, for each scan that arrived, how many scans were written and not
-    decoded at the moment it was written, itself included.
+    confirmed at the moment it was written, itself included.
 
-    A page confirms a scan when it has decoded it. Takes the same `timed` and
-    `late` as `scans_behind`.
+    A page confirms a scan, and those written before it, when it has decoded it.
+    It also confirms one it could not decode, which counts as confirmed when it
+    arrived. Takes the same `timed` and `late` as `scans_behind`.
     """
     written = [item["written"] for item in timed]
-    decoded = [
-        math.inf
-        if item["decoded"] is None
-        else max(
-            item["decoded"] + late * item["uncertainty"], math.nextafter(item["written"], math.inf)
-        )
-        for item in timed
-    ]
-    return [depth + 1 for depth in queue_depths(written, decoded)]
+    confirmed = []
+    for item in timed:
+        done = item["arrived"] if item["decoded"] is None else item["decoded"]
+        done += late * item["uncertainty"]
+        confirmed.append(max(done, math.nextafter(item["written"], math.inf)))
+    return [depth + 1 for depth in queue_depths(written, _first_from(confirmed))]
 
 
 def _timed_scans(scans, clock):

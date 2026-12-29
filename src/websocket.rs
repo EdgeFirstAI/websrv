@@ -2139,13 +2139,18 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn compressing_a_large_frame_does_not_hold_up_other_connections() {
-        let sending = tokio::spawn(async {
+    async fn compressing_a_packed_scan_does_not_hold_up_other_connections() {
+        let data = &include_bytes!("../tests/fixtures/packed/fusion-lidar.cdr")[..];
+        let mut viewer = Relay::new(|| 0).viewer(false);
+        viewer.packed = true;
+        let mut writer = ScanWriter::new(&viewer);
+        let sending = tokio::spawn(async move {
+            let scan = Scan::new(Bytes::from_static(data), None);
             let mut sink = SlowSink {
                 slow: true,
                 frames: 0,
             };
-            assert!(send_large_frame(&mut sink, Frame::binary("scan")).await);
+            assert!(writer.send(&mut sink, scan, "test").await);
             assert_eq!(sink.frames, 1);
             Instant::now()
         });

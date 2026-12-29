@@ -101,6 +101,13 @@ fn a_long_list_of_fields_takes_no_memory() {
 }
 
 #[test]
+fn a_cloud_without_points_takes_little_memory() {
+    let (bytes, packed) = allocated(&cloud(0, 255 * 255 * 8, 255, 255));
+    assert!(packed);
+    assert!(bytes < 100_000, "{bytes} bytes");
+}
+
+#[test]
 fn a_packed_cloud_takes_little_more_than_its_data() {
     let cdr = cloud(20_000, 32, 1, 4);
     let (bytes, packed) = allocated(&cdr);

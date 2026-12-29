@@ -150,7 +150,7 @@ struct Points<'a> {
     /// Offsets of `x`, `y` and `z` in a point.
     axes: [usize; 3],
     /// Offset in a point of the byte each plane after the positions holds. There
-    /// are at most `point_step`.
+    /// are at most `point_step`, and none for a cloud without points.
     planes: Vec<usize>,
 }
 
@@ -170,22 +170,27 @@ impl<'a> Points<'a> {
         }
 
         let big_endian = cloud.is_bigendian();
+        let mut plane_count = 0;
         let mut planes = Vec::new();
         for field in fields {
             let size = *DATATYPE_SIZES.get(field.datatype as usize)?;
-            let count = usize::from(u8::try_from(field.count).ok()?);
+            let elements = usize::from(u8::try_from(field.count).ok()?);
             let offset = field.offset as usize;
-            if size * count == 0 || offset + size * count > point_step {
+            if size * elements == 0 || offset + size * elements > point_step {
                 return None;
             }
             if is_axis(field) {
                 continue;
             }
-            if planes.len() + size * count > point_step {
+            plane_count += size * elements;
+            if plane_count > point_step {
                 return None;
             }
-            planes.try_reserve(size * count).ok()?;
-            for element in 0..count {
+            if count == 0 {
+                continue;
+            }
+            planes.try_reserve(size * elements).ok()?;
+            for element in 0..elements {
                 let value = offset + element * size;
                 planes.extend(
                     (0..size).map(|byte| value + if big_endian { size - 1 - byte } else { byte }),

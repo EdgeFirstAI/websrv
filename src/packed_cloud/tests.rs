@@ -212,6 +212,7 @@ fn every_fixture_packs_to_its_expected_bytes() {
 }
 
 #[test]
+#[cfg_attr(not(target_arch = "aarch64"), ignore = "only aarch64 has two versions")]
 fn both_versions_agree_on_random_clouds() {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     for i in 0..600 {
@@ -222,6 +223,7 @@ fn both_versions_agree_on_random_clouds() {
 }
 
 #[test]
+#[cfg_attr(not(target_arch = "aarch64"), ignore = "only aarch64 has two versions")]
 fn both_versions_agree_on_every_halfway_coordinate() {
     let halves: Vec<f32> = (-525..=525).map(|i| i as f32 / 8.0).collect();
     for scale in [1.0, 2.0, 64.0] {

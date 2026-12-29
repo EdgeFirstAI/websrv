@@ -237,7 +237,15 @@ A connection to `/api/rt/<topic>` opened with `?format=packed` gets each point c
 - Every other field unchanged, in the order of the cloud.
 - Each value split into its bytes: the low bytes of all points first, then the next bytes, and so on.
 
-A cloud is sent as published if it has no `x`, `y` and `z` of type `FLOAT32`, if the header can't hold its fields, or if it reaches so far that the step does not fit in 32 bits. The connection logs the first one.
+A cloud is sent as published, and the connection logs the first one, if:
+
+- it doesn't have exactly one `x`, one `y` and one `z`, each a single `FLOAT32`;
+- a field has an unknown datatype, a count of 0, or an end beyond `point_step`;
+- it has more than 255 other fields, a field with a count over 255 or a name over 255 bytes, or its header would be over 65,535 bytes;
+- its other fields together are larger than `point_step`;
+- its sizes contradict its data: the points of a row are longer than `row_step`, or the rows longer than the data;
+- it reaches so far that the step does not fit in 32 bits;
+- there is no memory for the packed form.
 
 **Packed once.** A cloud is packed when the first connection takes it, on a thread for blocking work, and every other connection sends the same bytes. A cloud that no packed connection takes is never packed. The NEON version gives the same bytes as the scalar one, which other processors use.
 

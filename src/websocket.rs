@@ -278,18 +278,17 @@ pub async fn zenoh_listener(
             sample = subscriber.recv_async() => {
                 match sample {
                     Ok(sample) => {
-                        let received_ns = realtime_ns();
+                        let received_ns = timing.then(realtime_ns);
                         if let Some(observer) = &observer {
                             observer.observe();
                         }
                         let data = sample.payload().to_bytes().to_vec();
-                        let stamp = if timing {
-                            point_cloud_stamp(&sample, &data)
-                        } else {
-                            None
-                        };
-                        video_stream.broadcast(match stamp {
-                            Some(stamp) => Broadcast::Scan(Scan { data, stamp, received_ns }),
+                        let timed = received_ns
+                            .and_then(|ns| Some((ns, point_cloud_stamp(&sample, &data)?)));
+                        video_stream.broadcast(match timed {
+                            Some((received_ns, stamp)) => {
+                                Broadcast::Scan(Scan { data, stamp, received_ns })
+                            }
                             None => Broadcast::Binary(data),
                         });
                     }
@@ -395,6 +394,22 @@ where
     }
 }
 
+/// Writes `scan` to a client, followed by its timing message if `timing` is
+/// set. Returns false as [`send_frame`] does.
+async fn send_scan<S>(sink: &mut S, scan: Scan, timing: bool) -> bool
+where
+    S: Sink<Frame> + Unpin,
+{
+    if !send_frame(sink, Frame::binary(scan.data)).await {
+        return false;
+    }
+    if !timing {
+        return true;
+    }
+    let message = timing_message(scan.stamp, scan.received_ns, realtime_ns());
+    send_frame(sink, Frame::text(message)).await
+}
+
 /// WebSocket handler for `/api/rt/{*topic}` routes.
 ///
 /// Creates a per-connection MessageStream, spawns a zenoh_listener, and
@@ -491,10 +506,8 @@ pub async fn websocket_handler<T: WebSocketContext>(
                         Ok(Broadcast::Text(text)) => {
                             if !send_frame(&mut sink, Frame::text(text)).await { break; }
                         }
-                        Ok(Broadcast::Scan(Scan { data, stamp, received_ns })) => {
-                            if !send_frame(&mut sink, Frame::binary(data)).await { break; }
-                            let message = timing_message(stamp, received_ns, realtime_ns());
-                            if !send_frame(&mut sink, Frame::text(message)).await { break; }
+                        Ok(Broadcast::Scan(scan)) => {
+                            if !send_scan(&mut sink, scan, timing).await { break; }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             warn!("WebSocket subscriber lagged by {n} messages, skipping to latest");
@@ -669,6 +682,27 @@ mod tests {
             timing_message(stamp, 20, 10),
             r#"{"timing":{"sec":-1,"nanosec":5,"received_ns":20,"written_ns":20}}"#
         );
+    }
+
+    #[tokio::test]
+    async fn a_scan_has_a_timing_message_only_on_a_timed_connection() {
+        for (timing, expected) in [
+            (false, vec![OpCode::Binary]),
+            (true, vec![OpCode::Binary, OpCode::Text]),
+        ] {
+            let (mut sink, frames) = futures::channel::mpsc::unbounded();
+            let scan = Scan {
+                data: vec![1, 2, 3],
+                stamp: Time { sec: 1, nanosec: 2 },
+                received_ns: 3,
+            };
+            assert!(send_scan(&mut sink, scan, timing).await);
+            drop(sink);
+            let frames: Vec<Frame> = frames.collect().await;
+            let opcodes: Vec<_> = frames.iter().map(|frame| frame.opcode()).collect();
+            assert_eq!(opcodes, expected);
+            assert_eq!(&frames[0].payload()[..], [1, 2, 3]);
+        }
     }
 
     #[test]

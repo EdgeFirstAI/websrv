@@ -151,9 +151,9 @@ python tools/stream-bench/stream_bench.py topics --url https://DEVICE --duration
   fusion/lidar costmap/costmap costmap/obstacles planner/plan camera/h264
 ```
 
-With `--format packed`, the tool asks for packed point clouds, accepts them compressed and confirms each one.
+With `--format packed`, the tool asks for packed point clouds and confirms each one. Their bodies are compressed, so `Mbit/s` is then close to `Mbit/s received`.
 
-`Mbit/s` counts the messages and `Mbit/s received` what crossed the connection, which is less when websrv compresses the topic, with `--compress` or `--format packed`. Each topic is a connection of its own, so don't measure topics during a run.
+`Mbit/s` counts the messages and `Mbit/s received` what crossed the connection, which is less when websrv compresses the connection, with `--compress`. Each topic is a connection of its own, so don't measure topics during a run.
 
 ## Write the report
 
@@ -172,7 +172,7 @@ Copy [REPORT-TEMPLATE.md](REPORT-TEMPLATE.md), fill in its first section, and pa
 - **Scans websrv skipped for a viewer** is given for the connection to the page's topic that missed the most, as a range. websrv logs how many point clouds a connection skipped and in how long, at most every 10 s and when the connection closes. The low end adds up the messages that lie within the measurement, and the high end also those that reach over its start or end. The verdict uses the low end. The tool reads the journal 6 s after it has closed the pages, so that the last message is in it. A websrv that keeps point clouds in a queue does not log them as skipped scans, but among the messages lost from full queues.
 - **websrv CPU for the first viewer** is the increase over the run with no viewer.
 - **Point cloud for each viewer, after decompression** counts the bytes the page was given. When websrv compresses the topic, fewer crossed the network. The report also gives what the device sent on its busiest interface, for all connections together.
-- **Sent by the device for each viewer** replaces it as the target for packed scans, which are compressed. It is the traffic of the device's busiest interface above that of the run with no viewer, divided by the number of viewers. It includes everything the page receives and the network's own overhead. `topics --format packed` gives the topic alone.
+- **Point cloud for each viewer, as sent** replaces it for packed scans. The body of a packed scan is compressed before websrv sends it and the page counts the message before unpacking it, so this is its size on the network, without the overhead of the protocols. **Sent by the device for each viewer** is given beside it where plain and packed runs are compared: the traffic of the device's busiest interface above that of the run with no viewer, divided by the number of viewers. It includes everything the page receives.
 - **Scans written and not decoded** is how many scans websrv had written to a viewer, the last one included, that the page had not decoded by then. A scan that the page could not decode counts until it arrived. A page confirms a packed scan when it has decoded it or found that it can't, and websrv sends no more while two are unconfirmed, so the number is at most 2 for packed scans. The two values are for the page's clock as early and as late as its uncertainty allows. The target is `missed` if even the low one is over 2. When a page is slow, websrv writes the next scan as soon as a confirmation arrives, which is often within the clock's uncertainty of the decoding. The high value is then 3 and the target `not decided`.
 - **Page main thread** compares the longest decoding of all repeats with 8 ms. Browsers report no task under 50 ms, and drawing is not included, so a short decoding is `not decided`. Record a performance profile in the browser's developer tools to decide it.
 - **Rate of a topic** comes from the stamps of its messages. More than two periods without a message at the start or the end of the run count as missing messages.

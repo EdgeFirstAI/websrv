@@ -69,11 +69,7 @@ CONFIG_DIR="/etc/default"
 # ---------------------------------------------------------------------------
 # Compression of Packed Point Clouds
 # ---------------------------------------------------------------------------
-# How connections opened with ?format=packed are compressed, once for each
-# connection. A higher level sends less and takes more CPU time.
+# Deflate level of point clouds sent to connections opened with ?format=packed.
+# A higher level sends less and takes more CPU time.
 # Accepted values: 1 (fastest) to 9 (smallest)
 PACKED_COMPRESSION_LEVEL="1"
-
-# Size of the compressor's window as a power of two bytes.
-# Accepted values: 9 (512 B) to 15 (32 kB)
-PACKED_COMPRESSION_WINDOW="15"

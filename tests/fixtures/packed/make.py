@@ -8,6 +8,7 @@ import hashlib
 import math
 import random
 import struct
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -129,6 +130,15 @@ class Cloud:
         return bytes(out)
 
 
+def deflated(packed, change=lambda body: body, after=b""):
+    """Returns `packed` with its body changed by `change` and compressed, and
+    `after` behind the end of the stream."""
+    length = struct.unpack_from("<H", packed, 6)[0]
+    compressor = zlib.compressobj(6, zlib.DEFLATED, -15)
+    body = compressor.compress(change(packed[length:])) + compressor.flush()
+    return packed[:5] + b"\x01" + packed[6:length] + body + after
+
+
 def as_float32(value):
     return struct.unpack("<f", struct.pack("<f", value))[0]
 
@@ -243,7 +253,13 @@ def main():
     for name, cloud in make_clouds().items():
         files[f"{name}.cdr"] = cloud.cdr()
         files[f"{name}.packed"] = cloud.packed()
-    files["truncated.packed"] = files["fusion-lidar.packed"][:-100]
+    lidar = files["fusion-lidar.packed"]
+    files["truncated.packed"] = lidar[:-100]
+    for name in ("example", "fusion-lidar", "nan", "far", "empty", "big-endian"):
+        files[f"{name}.deflated.packed"] = deflated(files[f"{name}.packed"])
+    files["too-long.deflated.packed"] = deflated(lidar, lambda body: body + b"\x00")
+    files["short.deflated.packed"] = deflated(lidar, lambda body: body[:-1])
+    files["trailing.deflated.packed"] = deflated(lidar, after=b"\x00")
     for name, data in files.items():
         (HERE / name).write_bytes(data)
     sums = [f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in sorted(files.items())]

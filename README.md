@@ -110,8 +110,7 @@ HTTPS_PORT=8443 HTTP_PORT=8080 CERT_DIR=/etc/ssl edgefirst-websrv
 | `--storage-path` | `STORAGE_PATH` | `.` | MCAP storage directory |
 | `--system` | `SYSTEM` | `false` | Run in system mode |
 | `--config-dir` | `CONFIG_DIR` | `/etc/default` | Service configuration directory |
-| `--packed-compression-level` | `PACKED_COMPRESSION_LEVEL` | `1` | Deflate level of connections with packed point clouds, 1 (fastest) to 9 (smallest) |
-| `--packed-compression-window` | `PACKED_COMPRESSION_WINDOW` | `15` | Deflate window of those connections as a power of two bytes, 9 (512 B) to 15 (32 kB) |
+| `--packed-compression-level` | `PACKED_COMPRESSION_LEVEL` | `1` | Deflate level of packed point clouds, 1 (fastest) to 9 (smallest) |
 
 Run `edgefirst-websrv --help` for full options.
 

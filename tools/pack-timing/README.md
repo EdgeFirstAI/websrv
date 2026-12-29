@@ -1,8 +1,8 @@
 # Pack Timing
 
-Times the packing of recorded point clouds and the compression of the packed messages, each on its own, on one CPU core. Use it on the device to choose how websrv compresses packed point clouds.
+Times the packing of recorded point clouds and the compression of the packed messages, each on its own, on one CPU core. Use it on the device to compare the ways to compress them.
 
-It is a separate crate, so its compressors are not part of websrv. The packing is websrv's own source, `src/packed_cloud/`.
+It is a separate crate, so the other compressors are not part of websrv. The packing and the compression in the row `As websrv` are websrv's own source, `src/packed_cloud/`.
 
 ## Build
 
@@ -42,7 +42,7 @@ The output is a Markdown table. Times are CPU time of the one thread, so other p
 | `zlib-rs level L, window W` | Deflating packed scans as one WebSocket connection does, with a window of 2^W bytes |
 | `miniz_oxide level L` | The same with the other deflate implementation, whose window is always 32 kB |
 | `nothing carried` | The compressor starts afresh for each scan |
-| `whole message in one call` | Each scan becomes a deflate stream of its own, which can be made once for all viewers |
+| `As websrv, level 1` | Compressing the packed scans with websrv's own code, which it does once for all viewers |
 | `zstd level 1` | Compressing each packed scan on its own with zstd |
 | `Plain scan` | Deflating the scan as published, for comparison |
 

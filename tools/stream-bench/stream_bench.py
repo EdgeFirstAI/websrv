@@ -84,7 +84,7 @@ def parse_arguments(argv=None):
         "--format",
         choices=("plain", "packed"),
         default="plain",
-        help="form of point clouds; packed ones are accepted compressed (default: plain)",
+        help="form of point clouds (default: plain)",
     )
     survey.add_argument("--json", action="store_true", help="write JSON instead of a table")
     survey.add_argument("topics", nargs="+")

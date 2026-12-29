@@ -1,6 +1,6 @@
 # Packed point cloud fixtures
 
-Made-up point clouds and their packed form. For each name, `<name>.cdr` is a `sensor_msgs/msg/PointCloud2` as published, and `<name>.packed` is the exact message a connection with `format=packed` receives for it.
+Made-up point clouds and their packed form. For each name, `<name>.cdr` is a `sensor_msgs/msg/PointCloud2` as published, and `<name>.packed` is the exact message a connection with `format=packed&compress=false` receives for it. `<name>.deflated.packed` is the same message with a compressed body, as a connection with `format=packed` receives it. Its compressed bytes are one of many valid forms: compare what they inflate to.
 
 | Name | Points | What it covers |
 |---|---|---|
@@ -18,4 +18,12 @@ Made-up point clouds and their packed form. For each name, `<name>.cdr` is a `se
 | `big-endian` | 100 | Big-endian point data; the packed values are little-endian |
 | `truncated` | | Only `truncated.packed`: `fusion-lidar.packed` without its last 100 bytes, which a decoder must refuse |
 
-`make.py` writes every file from a fixed seed, with its own packing code, and needs only the Python standard library. `SHA256SUMS` lists the files; check them with `sha256sum -c SHA256SUMS`.
+`example`, `empty`, `fusion-lidar`, `nan`, `far` and `big-endian` have a compressed form. Three more files are made from `fusion-lidar` and exist only in that form. A decoder must refuse them:
+
+| Name | What is wrong with it |
+|---|---|
+| `too-long` | The body inflates to one byte more than the header allows |
+| `short` | The body inflates to one byte less |
+| `trailing` | One byte follows the end of the compressed stream |
+
+`make.py` writes every file from a fixed seed, with its own packing code, and needs only the Python standard library. Another version of zlib may compress to other bytes. `SHA256SUMS` lists the files; check them with `sha256sum -c SHA256SUMS`.

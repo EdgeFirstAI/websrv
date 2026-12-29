@@ -10,7 +10,7 @@
 //! |---|---|
 //! | 4 | `PCPK` |
 //! | 1 | Version, 1 |
-//! | 1 | Body encoding, 0 |
+//! | 1 | Body encoding: 0, or 1 for a compressed body |
 //! | 2 | Size of the header |
 //! | 4 + 4 | Seconds and nanoseconds of the cloud's stamp |
 //! | 4 | Number of points |
@@ -24,9 +24,14 @@
 //! position is a whole number of steps, stored as the difference from the point
 //! before with the sign in the lowest bit. An invalid point is -32768 steps on
 //! all three axes.
+//!
+//! A compressed body is one raw deflate stream of that body. The header is
+//! never compressed.
 
 use edgefirst_schemas::builtin_interfaces::Time;
 use edgefirst_schemas::sensor_msgs::{PointCloud2, PointFieldView};
+use miniz_oxide::deflate::core::{compress as deflate, CompressorOxide, TDEFLFlush, TDEFLStatus};
+use miniz_oxide::DataFormat;
 
 #[cfg(target_arch = "aarch64")]
 mod neon;
@@ -36,6 +41,9 @@ mod tests;
 const MAGIC: [u8; 4] = *b"PCPK";
 const VERSION: u8 = 1;
 const BODY_PLAIN: u8 = 0;
+const BODY_DEFLATED: u8 = 1;
+/// The least room the compressor is given to write to.
+const DEFLATE_ROOM: usize = 4096;
 /// Size of the header up to the frame name.
 const FIXED_HEADER: usize = 26;
 const FLOAT32: u8 = 7;
@@ -65,6 +73,41 @@ pub fn pack(cdr: &[u8]) -> Option<Vec<u8>> {
 /// Does the same as [`pack`], one value at a time.
 pub fn pack_scalar(cdr: &[u8]) -> Option<Vec<u8>> {
     pack_with(cdr, write_body)
+}
+
+/// Compresses the body of a message that [`pack`] returned, with a deflate
+/// `level` from 1, the fastest, to 9.
+///
+/// Returns `None` if there is no memory for the result, and for a message that
+/// isn't packed or whose body is compressed already.
+pub fn compress(message: &[u8], level: u8) -> Option<Vec<u8>> {
+    if !message.starts_with(&[MAGIC.as_slice(), &[VERSION, BODY_PLAIN]].concat()) {
+        return None;
+    }
+    let header = u16::from_le_bytes(message.get(6..8)?.try_into().ok()?);
+    let (header, mut body) = message.split_at_checked(header.into())?;
+    let mut output = Vec::new();
+    output.try_reserve(header.len() + body.len() / 4).ok()?;
+    output.extend(header);
+    output[5] = BODY_DEFLATED;
+
+    let mut compressor = Box::<CompressorOxide>::default();
+    compressor.set_format_and_level(DataFormat::Raw, level);
+    let mut written = output.len();
+    loop {
+        output.try_reserve(DEFLATE_ROOM).ok()?;
+        output.resize(output.capacity(), 0);
+        let room = &mut output[written..];
+        let (status, taken, given) = deflate(&mut compressor, body, room, TDEFLFlush::Finish);
+        written += given;
+        output.truncate(written);
+        body = &body[taken..];
+        match status {
+            TDEFLStatus::Done => return Some(output),
+            TDEFLStatus::Okay => {}
+            _ => return None,
+        }
+    }
 }
 
 /// Returns the stamp of a packed message, or `None` for any other message.

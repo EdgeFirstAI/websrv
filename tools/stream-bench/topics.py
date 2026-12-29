@@ -58,6 +58,7 @@ class TopicTap:
     """Receives one topic and keeps the size and stamp of each message.
 
     With `packed`, it asks for packed point clouds and confirms each one.
+    `compress` then says whether their bodies are compressed.
     """
 
     def __init__(self, base_url, topic, compress=False, packed=False):

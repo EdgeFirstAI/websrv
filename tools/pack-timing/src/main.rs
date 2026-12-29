@@ -193,9 +193,12 @@ fn miniz(level: i32, carried: bool) -> Method {
     deflate(Miniz(engine), carried)
 }
 
-/// Compresses each message into a stream of its own, in one call.
-fn miniz_once(level: u8) -> Method {
-    Box::new(move |scan| miniz_oxide::deflate::compress_to_vec(scan, level).len())
+/// Compresses each packed scan the way websrv does.
+fn compress(level: u8) -> Method {
+    Box::new(move |scan| {
+        let message = packed_cloud::compress(scan, level);
+        message.expect("a packed scan can be compressed").len()
+    })
 }
 
 fn zstd(level: i32) -> Method {
@@ -323,8 +326,7 @@ fn time_packed(scans: &[Vec<u8>], packed: &[Vec<u8>], settings: &Settings) {
         let name = format!("miniz_oxide level {level}, nothing carried");
         time(&name, packed, settings, miniz(level as i32, false));
     }
-    let name = "miniz_oxide level 1, whole message in one call";
-    time(name, packed, settings, miniz_once(1));
+    time("As websrv, level 1", packed, settings, compress(1));
     time("zstd level 1", packed, settings, zstd(1));
     let name = "Plain scan, zlib-rs level 1, window 15";
     time(name, scans, settings, zlib_rs(1, 15, true));

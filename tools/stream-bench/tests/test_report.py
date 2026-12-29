@@ -234,17 +234,24 @@ def make_packed(viewers=1, sent=9.0, **options):
 
 
 class PackedTest(unittest.TestCase):
-    def test_bandwidth_is_what_the_device_sent_for_a_viewer(self):
-        idle = make_result(0)
-        idle["device"]["sent_mbit_s"]["eth0"] = 4.0
-        name = "Sent by the device for each viewer"
-        self.assertEqual(verdicts(idle, make_packed(2, sent=23.0))[name], "met")
-        found = verdicts(idle, make_packed(2, sent=25.0))
+    def test_bandwidth_is_the_size_of_the_messages_as_sent(self):
+        name = "Point cloud for each viewer, as sent"
+        self.assertEqual(verdicts(make_packed(2, mbit_s=9.9))[name], "met")
+        found = verdicts(make_packed(2, mbit_s=10.1))
         self.assertEqual(found[name], "missed")
         self.assertNotIn("Point cloud for each viewer, after decompression", found)
-        self.assertEqual(verdicts(make_packed(2))[name], "not measured")
-        local = {**make_packed(2), "local": True}
-        self.assertEqual(verdicts(idle, local)[name], "not measured")
+        self.assertNotIn(name, verdicts(make_result(2)))
+
+    def test_traffic_for_a_viewer_needs_a_device_and_a_run_without_viewers(self):
+        idle = make_result(0)
+        idle["device"]["sent_mbit_s"]["eth0"] = 4.0
+        packed = make_packed(2, sent=23.0)
+        for results, others, expected in (
+            ([packed], [idle, packed], 9.5),
+            ([packed], [packed], None),
+            ([{**packed, "local": True}], [idle, packed], None),
+        ):
+            self.assertEqual(report.sent_for_a_viewer(results, report.group(others)), expected)
 
     def test_no_more_than_two_scans_may_be_unconfirmed(self):
         name = "Scans written and not decoded, at most"

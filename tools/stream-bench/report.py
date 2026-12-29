@@ -295,18 +295,14 @@ def main_thread_row(results):
     return "Page main thread", "no point cloud task over 8 ms", measured, verdict
 
 
-def bandwidth_row(results, others):
+def bandwidth_row(results):
     if scan_format(results[0]) != "plain":
-        value = sent_for_a_viewer(results, others)
-        return (
-            "Sent by the device for each viewer",
-            "10 Mbit/s",
-            number(value, " Mbit/s"),
-            judge(value, 10),
-        )
+        name = "Point cloud for each viewer, as sent"
+    else:
+        name = "Point cloud for each viewer, after decompression"
     value = median_of(results, lambda r: worst(r, lambda s: s["mbit_s"]))
     return (
-        "Point cloud for each viewer, after decompression",
+        name,
         "10 Mbit/s",
         number(value, " Mbit/s"),
         judge(value, 10),
@@ -375,7 +371,7 @@ def target_rows(results, groups, baseline=None):
     config = results[0]["config"]
     rows = []
     if config["viewers"] == 2 and config["network"] in GOOD_NETWORKS:
-        rows += [scans_row(results), *latency_rows(results), bandwidth_row(results, groups)]
+        rows += [scans_row(results), *latency_rows(results), bandwidth_row(results)]
         rows += websrv_rows(results, groups, baseline)
         rows += rate_rows(results, groups)
         rows.append(main_thread_row(results))
@@ -461,7 +457,7 @@ def measurement_rows(results):
         ("Scans in the sensor's period", range_text(results, scan("slots"), 0)),
         ("Sensor's period, ms", range_text(results, scan("period_ms"))),
         (
-            "Point cloud after decompression, Mbit/s for a viewer",
+            "Point cloud messages, Mbit/s for a viewer",
             range_text(results, scan("mbit_s")),
         ),
         (
@@ -556,7 +552,7 @@ def format_rows(plain, packed, groups):
 
     measures = [
         ("Sent by the device for each viewer, Mbit/s", lambda r: sent_for_a_viewer(r, groups)),
-        ("Point cloud after decompression, Mbit/s for a viewer", of_scans(lambda s: s["mbit_s"])),
+        ("Point cloud messages, Mbit/s for a viewer", of_scans(lambda s: s["mbit_s"])),
         ("websrv CPU, % of one core", lambda r: median_of(r, websrv_cpu)),
         ("websrv CPU above no viewer, % of one core", extra_cpu),
         (

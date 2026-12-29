@@ -55,7 +55,7 @@ Two viewers, on wired or good 5 GHz Wi-Fi, with the full navigation stack runnin
 |---|---|---|---|
 | Scans decoded in the browser | At least 99% of those published | | |
 | Scan published to decoded | 50 ms median, 100 ms at the 95th percentile | | |
-| Point cloud bandwidth | At most 10 Mbit/s for each viewer. The tool measures it after decompression | | |
+| Point cloud bandwidth | At most 10 Mbit/s for each viewer. The tool measures plain scans after decompression and packed scans as sent | | |
 | websrv CPU | At most 25% of one core for the first viewer and less than in the baseline, and 10% more for the second | | |
 | Effect on the robot | Odometry, costmap, planner and controller rates within 2% of those with no viewer | | |
 | Page main thread | No task over 8 ms from point cloud work | | |

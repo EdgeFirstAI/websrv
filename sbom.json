@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:a232367e-c235-4ae6-9208-f1788bea68c5",
+  "serialNumber": "urn:uuid:418076c6-c12b-4d98-9e00-17a472162495",
   "version": 1,
   "metadata": {
     "tools": [
@@ -17814,6 +17814,7 @@
         "registry+https://github.com/rust-lang/crates.io-index#mcap@0.25.0",
         "registry+https://github.com/rust-lang/crates.io-index#memmap@0.7.0",
         "registry+https://github.com/rust-lang/crates.io-index#mime@0.3.17",
+        "registry+https://github.com/rust-lang/crates.io-index#miniz_oxide@0.9.1",
         "registry+https://github.com/rust-lang/crates.io-index#percent-encoding@2.3.2",
         "registry+https://github.com/rust-lang/crates.io-index#pnet@0.35.0",
         "registry+https://github.com/rust-lang/crates.io-index#rcgen@0.14.10",

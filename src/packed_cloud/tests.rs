@@ -14,6 +14,20 @@ macro_rules! fixture {
     };
 }
 
+macro_rules! deflated {
+    ($name:literal) => {
+        (
+            $name,
+            include_bytes!(concat!("../../tests/fixtures/packed/", $name, ".packed")) as &[u8],
+            include_bytes!(concat!(
+                "../../tests/fixtures/packed/",
+                $name,
+                ".deflated.packed"
+            )) as &[u8],
+        )
+    };
+}
+
 const FIXTURES: [(&str, &[u8], &[u8]); 12] = [
     fixture!("example"),
     fixture!("empty"),
@@ -31,6 +45,41 @@ const FIXTURES: [(&str, &[u8], &[u8]); 12] = [
 
 const FLOAT32: u8 = 7;
 const SIZES: [usize; 9] = [0, 1, 1, 2, 2, 4, 4, 4, 8];
+
+const DEFLATED: [(&str, &[u8], &[u8]); 6] = [
+    deflated!("example"),
+    deflated!("empty"),
+    deflated!("fusion-lidar"),
+    deflated!("nan"),
+    deflated!("far"),
+    deflated!("big-endian"),
+];
+
+/// Returns the message with a plain body that `message`, one with a compressed
+/// body, stands for. Returns `None` if the stream does not end with the message
+/// or does not give a body of `length` bytes.
+fn inflated(message: &[u8], length: usize) -> Option<Vec<u8>> {
+    use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
+    use miniz_oxide::inflate::TINFLStatus;
+
+    assert_eq!((message[4], message[5]), (VERSION, BODY_DEFLATED));
+    let (header, body) = message.split_at(header_length(message));
+    let mut output = [header, &vec![0; length]].concat();
+    output[5] = BODY_PLAIN;
+    let (status, taken, given) = decompress(
+        &mut DecompressorOxide::new(),
+        body,
+        &mut output[header.len()..],
+        0,
+        inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    );
+    let complete = (TINFLStatus::Done, body.len(), length) == (status, taken, given);
+    complete.then_some(output)
+}
+
+fn header_length(message: &[u8]) -> usize {
+    u16::from_le_bytes([message[6], message[7]]).into()
+}
 
 /// A small deterministic random number generator.
 struct Random(u64);
@@ -441,4 +490,68 @@ fn a_packed_message_tells_its_stamp() {
     assert_eq!((stamp.sec, stamp.nanosec), (-7, 999_999_999));
     assert!(super::stamp(FIXTURES[0].1).is_none());
     assert!(super::stamp(b"PCPK").is_none());
+}
+
+#[test]
+fn a_compressed_body_inflates_to_the_plain_one() {
+    for (name, _, packed) in FIXTURES {
+        for level in [1, 9] {
+            let message = compress(packed, level).unwrap();
+            let length = packed.len() - header_length(packed);
+            assert!(
+                inflated(&message, length).as_deref() == Some(packed),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_body_that_does_not_shrink_is_compressed_whole() {
+    let mut random = Random(7);
+    let header = FIXTURES[1].2;
+    for length in [1, 4095, 4096, 300_000] {
+        let noise = (0..length).map(|_| random.next() as u8);
+        let packed: Vec<u8> = header.iter().copied().chain(noise).collect();
+        let message = compress(&packed, 1).unwrap();
+        assert!(inflated(&message, length) == Some(packed), "{length}");
+    }
+}
+
+#[test]
+fn only_a_packed_message_with_a_plain_body_is_compressed() {
+    let (_, cdr, packed) = FIXTURES[3];
+    let message = compress(packed, 1).unwrap();
+    for other in [cdr, &message, &packed[..5], &packed[..7], &packed[..40]] {
+        assert!(compress(other, 1).is_none());
+    }
+}
+
+#[test]
+fn the_compressed_fixtures_stand_for_the_plain_ones() {
+    for (name, packed, message) in DEFLATED {
+        let length = packed.len() - header_length(packed);
+        assert!(
+            inflated(message, length).as_deref() == Some(packed),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_damaged_compressed_fixtures_do_not_fit_their_header() {
+    let packed = FIXTURES[3].2;
+    let length = packed.len() - header_length(packed);
+    for message in [
+        &include_bytes!("../../tests/fixtures/packed/too-long.deflated.packed")[..],
+        &include_bytes!("../../tests/fixtures/packed/short.deflated.packed")[..],
+        &include_bytes!("../../tests/fixtures/packed/trailing.deflated.packed")[..],
+    ] {
+        assert_eq!(message[..5], packed[..5]);
+        assert_eq!(
+            message[6..header_length(packed)],
+            packed[6..header_length(packed)]
+        );
+        assert!(inflated(message, length).is_none());
+    }
 }

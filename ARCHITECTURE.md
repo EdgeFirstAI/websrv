@@ -247,9 +247,9 @@ A cloud is sent as published, and the connection logs the first one, if:
 - it reaches so far that the step does not fit in 32 bits;
 - there is no memory for the packed form.
 
-**Packed once.** A cloud is packed when the first connection takes it, on a thread for blocking work, and every other connection sends the same bytes. A cloud that no packed connection takes is never packed. The NEON version gives the same bytes as the scalar one, which other processors use.
+**Compressed body.** The body is one raw deflate stream (RFC 1951), which a browser undoes with `DecompressionStream('deflate-raw')`. A connection opened with `compress=false` gets it uncompressed. The header is never compressed and says which of the two follows. A packed connection doesn't use permessage-deflate for any message. `--packed-compression-level` sets the deflate level.
 
-**Compression.** A packed connection uses permessage-deflate unless it is opened with `compress=false`, also on the point cloud topics that are otherwise sent without it. `--packed-compression-level` and `--packed-compression-window` set its level and window. Each connection compresses on its own. The compression runs in the connection's task under `block_in_place`, so the runtime moves the thread's other connections to another thread meanwhile.
+**Made once.** A cloud is packed when the first connection takes it, and compressed when the first connection that wants it compressed does. Both run on a thread for blocking work, and every other connection sends the same bytes. A cloud that no packed connection takes is never packed. The NEON version of the packing gives the same bytes as the scalar one, which other processors use. The compressor is `miniz_oxide`, called directly; permessage-deflate uses the one that `flate2` was built with. If there is no memory for the compressed form, the cloud goes out with an uncompressed body.
 
 **Confirmation.** After decoding a packed cloud, the client sends its stamp:
 
@@ -1108,8 +1108,7 @@ Example not-found body (404):
 | `--mirror` | bool | true | Mirror video horizontally |
 | `--storage-path` | String | `.` | MCAP storage directory |
 | `--config-dir` | PathBuf | `/etc/default` | Service configuration directory |
-| `--packed-compression-level` | u8 | `1` | Deflate level of connections with packed point clouds, 1 to 9 |
-| `--packed-compression-window` | u8 | `15` | Deflate window of those connections as a power of two bytes, 9 to 15 |
+| `--packed-compression-level` | u8 | `1` | Deflate level of packed point clouds, 1 to 9 |
 
 ## Security Architecture
 
@@ -1627,7 +1626,7 @@ Auto-detection is based on the topic name containing `h264`, `jpeg` or `lidar`
 (which covers `lidar/points`, `lidar/clusters` and `fusion/lidar`). Clients
 can also explicitly disable compression with the `?compress=false` query parameter.
 
-Connections with [packed point clouds](#packed-point-clouds) are compressed on point cloud topics too.
+Connections with [packed point clouds](#packed-point-clouds) never use it. The bodies of the clouds are compressed instead.
 
 ### Deployment Checklist
 

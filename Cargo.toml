@@ -37,6 +37,7 @@ log = "0.4.34"
 mcap = "0.25.0"
 memmap = "0.7.0"
 mime = "0.3.17"
+miniz_oxide = "0.9"
 percent-encoding = "2.3.2"
 pnet = "0.35.0"
 rcgen = "0.14"
@@ -49,7 +50,7 @@ tokio = { version = "1.53.2", features = ["rt-multi-thread", "time", "io-std", "
 tokio-util = { version = "0.7", features = ["rt"] }
 tower-http = { version = "0.7", features = ["fs"] }
 uuid = { version = "1.27.0", features = ["v1", "v4", "serde"] }
-yawc = { version = "0.4", features = ["axum", "zlib"] }
+yawc = { version = "0.4", features = ["axum"] }
 zenoh = "1.10.1"
 rustls = { version = "0.23.45", features = ["aws-lc-rs"] }
 rustls-pemfile = "2.2.0"

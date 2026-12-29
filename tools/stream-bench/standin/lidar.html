@@ -13,6 +13,7 @@ const packed = new URLSearchParams(location.search).get('format') === 'packed'
 let received = 'plain'
 const canvas = document.getElementById('view').getContext('2d')
 let socket, pending, topic, startedMs, scans, frames, longTasks, memory, previousFrame
+let decoding = Promise.resolve()
 let samples = []
 
 function reset() {
@@ -59,8 +60,14 @@ function readPlain(buffer, view) {
     return points
 }
 
-function readPacked(buffer, view) {
+async function packedBody(buffer, view) {
     const body = new Uint8Array(buffer, view.getUint16(6, true))
+    if (view.getUint8(5) === 0) return body
+    const stream = new Blob([body]).stream().pipeThrough(new DecompressionStream('deflate-raw'))
+    return new Uint8Array(await new Response(stream).arrayBuffer())
+}
+
+function readPacked(body, view) {
     const count = view.getUint32(16, true)
     const metres = view.getUint32(20, true) / 1e6
     const points = new Float32Array(count * 2)
@@ -75,7 +82,7 @@ function readPacked(buffer, view) {
     return points
 }
 
-function onScan(buffer, arrivedMs) {
+function onScan(buffer, arrivedMs, socket) {
     const view = new DataView(buffer)
     const at = isPacked(view) ? 8 : 4
     received = isPacked(view) ? 'packed' : 'plain'
@@ -83,10 +90,14 @@ function onScan(buffer, arrivedMs) {
         sec: view.getInt32(at, true), nanosec: view.getUint32(at + 4, true), bytes: buffer.byteLength,
         receivedNs: null, writtenNs: null, arrivedMs, decodedMs: null, drawnMs: null,
     }
-    const points = isPacked(view) ? readPacked(buffer, view) : readPlain(buffer, view)
+    scans.push(scan)
+    decoding = decoding.then(() => decode(scan, buffer, view, socket))
+}
+
+async function decode(scan, buffer, view, socket) {
+    const points = isPacked(view) ? readPacked(await packedBody(buffer, view), view) : readPlain(buffer, view)
     scan.decodedMs = nowMs()
     if (isPacked(view)) socket.send(JSON.stringify({ ack: { sec: scan.sec, nanosec: scan.nanosec } }))
-    scans.push(scan)
     pending = { scan, points }
 }
 
@@ -114,7 +125,7 @@ function connect(name) {
         const atMs = nowMs()
         if (target !== socket) return
         if (typeof data === 'string') onText(JSON.parse(data), atMs)
-        else onScan(data, atMs)
+        else onScan(data, atMs, target)
     }
 }
 

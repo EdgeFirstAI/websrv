@@ -13,9 +13,7 @@
 //!   for them
 
 use axum::body::Bytes;
-use axum::extract::{FromRequestParts, State};
-use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::State;
 use axum::response::IntoResponse;
 
 use futures::{Sink, SinkExt, Stream, StreamExt};
@@ -25,11 +23,8 @@ use serde_json::value::RawValue;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::{broadcast, watch, OnceCell};
-use tokio::time::error::Elapsed;
 use tokio_util::sync::CancellationToken;
 
 use crate::packed_cloud;
@@ -88,6 +83,14 @@ pub enum Broadcast {
     Text(String),
 }
 
+/// How a connection gets the body of packed point clouds.
+#[derive(Clone, Copy)]
+enum PackedBody {
+    Plain,
+    /// Compressed with this deflate level.
+    Compressed(u8),
+}
+
 /// A point cloud on its way to the viewers.
 #[derive(Clone)]
 struct Scan {
@@ -96,6 +99,12 @@ struct Scan {
     /// The packed form, made when a viewer first asks for it. Holds `None` if
     /// the cloud can't be packed.
     packed: Arc<OnceCell<Option<Bytes>>>,
+    /// The packed form with a compressed body, made when a viewer first asks
+    /// for it. Holds `None` if it can't be made.
+    compressed: Arc<OnceCell<Option<Bytes>>>,
+    /// Number of times the body was compressed.
+    #[cfg(test)]
+    compressions: Arc<AtomicUsize>,
     /// `None` if no viewer asked for timing or the header cannot be read.
     receipt: Option<Receipt>,
 }
@@ -105,20 +114,43 @@ impl Scan {
         Self {
             data,
             packed: Arc::default(),
+            compressed: Arc::default(),
+            #[cfg(test)]
+            compressions: Arc::default(),
             receipt,
         }
     }
 
     /// Returns the packed form of the cloud, or `None` if it can't be packed.
-    /// Every viewer gets the same bytes.
-    async fn packed(&self) -> Option<Bytes> {
-        let pack = || async {
-            let data = self.data.clone();
-            let packed = tokio::task::spawn_blocking(move || packed_cloud::pack(&data));
-            packed.await.ok().flatten().map(Bytes::from)
+    /// Every viewer that asks for the same `body` gets the same bytes. If
+    /// compressing fails, the body is plain.
+    async fn packed(&self, body: PackedBody) -> Option<Bytes> {
+        let data = self.data.clone();
+        let packed = self
+            .packed
+            .get_or_init(|| off_runtime(move || packed_cloud::pack(&data)))
+            .await
+            .clone()?;
+        let PackedBody::Compressed(level) = body else {
+            return Some(packed);
         };
-        self.packed.get_or_init(pack).await.clone()
+        let plain = packed.clone();
+        self.compressed
+            .get_or_init(|| {
+                #[cfg(test)]
+                self.compressions.fetch_add(1, Ordering::Relaxed);
+                off_runtime(move || packed_cloud::compress(&plain, level))
+            })
+            .await
+            .clone()
+            .or(Some(packed))
     }
+}
+
+/// Runs `make` on a thread for blocking work. Returns `None` if it panics.
+async fn off_runtime(make: impl FnOnce() -> Option<Vec<u8>> + Send + 'static) -> Option<Bytes> {
+    let made = tokio::task::spawn_blocking(make).await;
+    made.ok().flatten().map(Bytes::from)
 }
 
 /// When a point cloud was taken and received.
@@ -391,7 +423,7 @@ impl Relay {
                 skipped: 0,
             },
             timing,
-            packed: false,
+            packed: None,
         }
     }
 
@@ -492,8 +524,8 @@ struct Viewer {
     scans: WaitingScans,
     /// Set if the connection reports timing.
     timing: Option<TimedViewer>,
-    /// True if the connection gets point clouds in their packed form.
-    packed: bool,
+    /// Set if the connection gets point clouds in their packed form.
+    packed: Option<PackedBody>,
 }
 
 /// A connection's position in the point clouds of one Zenoh key.
@@ -758,39 +790,10 @@ pub trait WebSocketContext: Send + Sync + 'static {
     fn bridge_observer(&self, _topic: &str) -> Option<BridgeObserver> {
         None
     }
-    /// Returns how connections with packed point clouds are compressed.
-    fn packed_compression(&self) -> PackedCompression {
-        PackedCompression::default()
-    }
-}
-
-/// How permessage-deflate compresses a connection with packed point clouds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PackedCompression {
-    /// Deflate level, from 1, the fastest, to 9.
-    pub level: u8,
-    /// Size of the window as a power of two, from 9 to 15.
-    pub window_bits: u8,
-}
-
-impl Default for PackedCompression {
-    fn default() -> Self {
-        Self {
-            level: 1,
-            window_bits: 15,
-        }
-    }
-}
-
-impl PackedCompression {
-    fn options(self) -> Options {
-        let options = Options::default()
-            .with_compression_level(yawc::CompressionLevel::new(self.level.into()));
-        if self.window_bits < 15 {
-            options.with_server_max_window_bits(self.window_bits)
-        } else {
-            options
-        }
+    /// Returns the deflate level of packed point clouds, from 1, the fastest,
+    /// to 9.
+    fn packed_compression_level(&self) -> u8 {
+        1
     }
 }
 
@@ -804,7 +807,8 @@ pub struct WsParams {
     /// Enable permessage-deflate compression (default: true).
     /// Set to `false` for pre-compressed streams (e.g. H.264) to skip deflate.
     /// Note: topics matched by `is_incompressible_topic` never use compression
-    /// regardless of this parameter.
+    /// regardless of this parameter. With `format=packed` it says whether the
+    /// body of each packed point cloud is compressed instead.
     #[serde(default = "default_true")]
     pub compress: bool,
     /// Send a timing message after each point cloud and answer pings
@@ -832,12 +836,10 @@ fn default_true() -> bool {
 /// Returns true if the topic is sent without permessage-deflate: H.264 video,
 /// JPEG images, and LiDAR and obstacle point clouds.
 fn is_incompressible_topic(topic: &str) -> bool {
-    is_image_topic(topic) || topic.contains("lidar") || topic.contains("costmap/obstacles")
-}
-
-/// Returns true if the topic holds H.264 video or JPEG images.
-fn is_image_topic(topic: &str) -> bool {
-    topic.contains("h264") || topic.contains("jpeg")
+    topic.contains("h264")
+        || topic.contains("jpeg")
+        || topic.contains("lidar")
+        || topic.contains("costmap/obstacles")
 }
 
 /// Maps `/api/rt/{*topic}` path remainder to a Zenoh application key.
@@ -853,55 +855,13 @@ pub(crate) fn zenoh_key_from_ws_path(topic: &str) -> String {
 // WebSocket Handlers
 // ============================================================================
 
-/// A WebSocket upgrade in which the client's hint that it can use a smaller
-/// window is left unanswered.
-pub struct Upgrade(pub IncomingUpgrade);
-
-impl<S: Sync> FromRequestParts<S> for Upgrade {
-    type Rejection = StatusCode;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, StatusCode> {
-        remove_client_window(&mut parts.headers);
-        IncomingUpgrade::from_request_parts(parts, state)
-            .await
-            .map(Self)
-    }
-}
-
-/// Removes `client_max_window_bits` from the client's compression offer.
-fn remove_client_window(headers: &mut HeaderMap) {
-    let Some(offer) = headers
-        .get(header::SEC_WEBSOCKET_EXTENSIONS)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return;
-    };
-    let is_client_window = |parameter: &str| {
-        let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
-        name.trim() == "client_max_window_bits"
-            && value.trim().bytes().all(|byte| byte.is_ascii_digit())
-    };
-    let kept: Vec<_> = offer
-        .split(';')
-        .filter(|parameter| !is_client_window(parameter))
-        .collect();
-    if let Ok(offer) = HeaderValue::from_str(&kept.join(";")) {
-        headers.insert(header::SEC_WEBSOCKET_EXTENSIONS, offer);
-    }
-}
-
 /// Writes `frame` to a client. Returns false if the connection failed or the
 /// client did not take the frame within [`SEND_TIMEOUT`].
 async fn send_frame<S>(sink: &mut S, frame: Frame) -> bool
 where
     S: Sink<Frame> + Unpin,
 {
-    sent(tokio::time::timeout(SEND_TIMEOUT, sink.send(frame)).await)
-}
-
-/// Returns whether a write succeeded, and logs why it didn't.
-fn sent<E>(result: Result<Result<(), E>, Elapsed>) -> bool {
-    match result {
+    match tokio::time::timeout(SEND_TIMEOUT, sink.send(frame)).await {
         Ok(Ok(())) => true,
         Ok(Err(_)) => {
             debug!("WebSocket sink error, closing");
@@ -914,35 +874,12 @@ fn sent<E>(result: Result<Result<(), E>, Elapsed>) -> bool {
     }
 }
 
-/// Does the same as [`send_frame`] for a frame that takes long to compress,
-/// without holding up the other tasks of the runtime's thread meanwhile.
-async fn send_large_frame<S>(sink: &mut S, frame: Frame) -> bool
-where
-    S: Sink<Frame> + Unpin,
-{
-    if Handle::current().runtime_flavor() != RuntimeFlavor::MultiThread {
-        return send_frame(sink, frame).await;
-    }
-    let send = async {
-        sink.feed(frame).await?;
-        // The first flush compresses the frame.
-        let flushed = futures::future::poll_fn(|context| {
-            Poll::Ready(tokio::task::block_in_place(|| {
-                sink.poll_flush_unpin(context)
-            }))
-        });
-        match flushed.await {
-            Poll::Ready(result) => result,
-            Poll::Pending => sink.flush().await,
-        }
-    };
-    sent(tokio::time::timeout(SEND_TIMEOUT, send).await)
-}
-
 /// Writes point clouds the way a connection asked for them.
 struct ScanWriter {
     /// True if a timing message follows each cloud.
     timing: bool,
+    /// Set on a connection with packed clouds.
+    body: Option<PackedBody>,
     /// The clouds to be confirmed, on a connection with packed clouds.
     unconfirmed: Option<Unconfirmed>,
     /// True once a cloud that can't be packed has been logged.
@@ -953,7 +890,8 @@ impl ScanWriter {
     fn new(viewer: &Viewer) -> Self {
         Self {
             timing: viewer.timing.is_some(),
-            unconfirmed: viewer.packed.then(Unconfirmed::default),
+            body: viewer.packed,
+            unconfirmed: viewer.packed.map(|_| Unconfirmed::default()),
             logged_unpacked: false,
         }
     }
@@ -977,18 +915,19 @@ impl ScanWriter {
     where
         S: Sink<Frame> + Unpin,
     {
-        let written = if let Some(unconfirmed) = &mut self.unconfirmed {
-            let packed = scan.packed().await;
+        let packed = match self.body {
+            Some(body) => scan.packed(body).await,
+            None => None,
+        };
+        if let Some(unconfirmed) = &mut self.unconfirmed {
             if let Some(stamp) = packed.as_deref().and_then(packed_cloud::stamp) {
                 unconfirmed.record(stamp);
             } else if !self.logged_unpacked {
                 self.logged_unpacked = true;
                 warn!("WebSocket {name} gets point clouds that can't be packed, sending them as published");
             }
-            send_large_frame(sink, Frame::binary(packed.unwrap_or(scan.data))).await
-        } else {
-            send_frame(sink, Frame::binary(scan.data)).await
-        };
+        }
+        let written = send_frame(sink, Frame::binary(packed.unwrap_or(scan.data))).await;
         if !written {
             return false;
         }
@@ -1087,7 +1026,7 @@ where
     C: Stream<Item = Frame> + Unpin,
 {
     let mut writer = ScanWriter::new(&viewer);
-    let reads_text = writer.timing || viewer.packed;
+    let reads_text = writer.timing || viewer.packed.is_some();
     let mut pong_limit = PongLimit::default();
     let mut skip_log = SkipLog::new(Instant::now());
     let mut ping_interval =
@@ -1185,11 +1124,12 @@ where
 ///
 /// With `?format=packed`, each point cloud is sent in its packed form, see
 /// [`packed_cloud`], and the client confirms it with an `ack` text message that
-/// holds its stamp. While two clouds are unconfirmed, no other is sent, and the
+/// holds its stamp. The body is compressed unless the client asks for
+/// `compress=false`. While two clouds are unconfirmed, no other is sent, and the
 /// newest waits. A cloud that can't be packed is sent as published and needs no
 /// confirmation. The parameter is ignored for a topic with a wildcard.
 pub async fn websocket_handler<T: WebSocketContext>(
-    Upgrade(ws): Upgrade,
+    ws: IncomingUpgrade,
     State(ctx): State<Arc<T>>,
     axum::extract::Path(topic): axum::extract::Path<String>,
     axum::extract::Query(params): axum::extract::Query<WsParams>,
@@ -1199,26 +1139,24 @@ pub async fn websocket_handler<T: WebSocketContext>(
     // `{hostname}/` on the wire.
     let topic = zenoh_key_from_ws_path(&topic);
     let packed = params.packed && !has_wildcard(&topic);
-    let compressible = if packed {
-        !is_image_topic(&topic)
-    } else {
-        !is_incompressible_topic(&topic)
-    };
-    let use_compression = params.compress && compressible;
-    let options = if !use_compression {
-        Options::default().without_compression()
-    } else if packed {
-        ctx.packed_compression().options()
-    } else {
+    let use_compression = params.compress && !packed && !is_incompressible_topic(&topic);
+    let options = if use_compression {
         Options::default().with_compression_level(yawc::CompressionLevel::fast())
+    } else {
+        Options::default().without_compression()
+    };
+    let body = match (packed, params.compress) {
+        (false, _) => None,
+        (true, false) => Some(PackedBody::Plain),
+        (true, true) => Some(PackedBody::Compressed(ctx.packed_compression_level())),
     };
 
     info!(
         "WebSocket {topic}{} — compression {}",
-        if packed {
-            " as packed point clouds"
-        } else {
-            ""
+        match body {
+            Some(PackedBody::Compressed(_)) => " as compressed packed point clouds",
+            Some(PackedBody::Plain) => " as packed point clouds",
+            None => "",
         },
         if use_compression { "on" } else { "off" }
     );
@@ -1242,7 +1180,7 @@ pub async fn websocket_handler<T: WebSocketContext>(
         ctx.bridge_observer(&topic),
         params.timing,
     );
-    viewer.packed = packed;
+    viewer.packed = body;
 
     tokio::spawn(async move {
         let name = format!("{} on {topic}", membership.number);
@@ -1266,7 +1204,7 @@ pub async fn websocket_handler<T: WebSocketContext>(
 /// Forwards messages from the global error stream to connected clients.
 /// No zenoh subscription is created.
 pub async fn websocket_handler_errors<T: WebSocketContext>(
-    Upgrade(ws): Upgrade,
+    ws: IncomingUpgrade,
     State(ctx): State<Arc<T>>,
 ) -> impl IntoResponse {
     let options = Options::default().with_compression_level(yawc::CompressionLevel::fast());
@@ -2054,113 +1992,59 @@ mod tests {
         assert_eq!(unconfirmed.0.len(), 1);
     }
 
+    const FUSION_LIDAR: &[u8] = include_bytes!("../tests/fixtures/packed/fusion-lidar.cdr");
+    const FUSION_LIDAR_PACKED: &[u8] =
+        include_bytes!("../tests/fixtures/packed/fusion-lidar.packed");
+
+    #[tokio::test]
+    async fn a_scan_is_packed_and_compressed_once_for_every_viewer() {
+        let relay = Relay::new(|| 0);
+        let mut viewers = [(); 4].map(|_| relay.viewer(false));
+        relay.send_scan(KEY, Bytes::from_static(FUSION_LIDAR), None);
+        let scans = viewers.each_mut().map(|v| v.scans.take().unwrap());
+        assert!(scans.iter().all(|scan| !scan.packed.initialized()));
+
+        let (plain, compressed) = (PackedBody::Plain, PackedBody::Compressed(1));
+        let packed = tokio::join!(
+            scans[0].packed(compressed),
+            scans[1].packed(plain),
+            scans[2].packed(compressed),
+            scans[3].packed(plain),
+        );
+        let [a, b, c, d] = [packed.0, packed.1, packed.2, packed.3].map(Option::unwrap);
+        assert_eq!(scans[0].compressions.load(Ordering::Relaxed), 1);
+        assert_eq!(a.as_ptr(), c.as_ptr());
+        assert_eq!(b.as_ptr(), d.as_ptr());
+        assert_eq!(b, FUSION_LIDAR_PACKED);
+        assert_eq!(a, packed_cloud::compress(FUSION_LIDAR_PACKED, 1).unwrap());
+    }
+
     #[test]
-    fn only_the_clients_window_is_removed_from_its_offer() {
-        for (offer, kept) in [
-            (
-                "permessage-deflate; client_max_window_bits",
-                "permessage-deflate",
-            ),
-            (
-                "permessage-deflate; client_max_window_bits = 12 ; server_max_window_bits=10",
-                "permessage-deflate; server_max_window_bits=10",
-            ),
-            (
-                "permessage-deflate; server_no_context_takeover",
-                "permessage-deflate; server_no_context_takeover",
-            ),
-            (
-                "permessage-deflate; client_max_window_bits, permessage-deflate",
-                "permessage-deflate; client_max_window_bits, permessage-deflate",
-            ),
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(header::SEC_WEBSOCKET_EXTENSIONS, offer.parse().unwrap());
-            remove_client_window(&mut headers);
-            assert_eq!(headers[header::SEC_WEBSOCKET_EXTENSIONS], kept);
-        }
-        let mut headers = HeaderMap::new();
-        remove_client_window(&mut headers);
-        assert!(headers.is_empty());
+    fn packing_and_compressing_leave_the_runtime_threads_free() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let scan = Scan::new(Bytes::from_static(FUSION_LIDAR), None);
+            for body in [PackedBody::Plain, PackedBody::Compressed(1)] {
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                let occupied = tokio::task::spawn_blocking(move || released.recv());
+                let mut packing = std::pin::pin!(scan.packed(body));
+                let wait = Duration::from_millis(50);
+                assert!(tokio::time::timeout(wait, &mut packing).await.is_err());
+                release.send(()).unwrap();
+                occupied.await.unwrap().unwrap();
+                assert!(packing.await.is_some());
+            }
+        });
     }
 
     #[tokio::test]
-    async fn a_scan_is_packed_once_for_every_viewer() {
-        let data = &include_bytes!("../tests/fixtures/packed/fusion-lidar.cdr")[..];
-        let expected = &include_bytes!("../tests/fixtures/packed/fusion-lidar.packed")[..];
-        let relay = Relay::new(|| 0);
-        let mut viewers = [relay.viewer(false), relay.viewer(false)];
-        relay.send_scan(KEY, Bytes::from_static(data), None);
-        let [first, second] = viewers.each_mut().map(|v| v.scans.take().unwrap());
-        assert!(!first.packed.initialized());
-        let (first, second) = tokio::join!(first.packed(), second.packed());
-        let (first, second) = (first.unwrap(), second.unwrap());
-        assert_eq!(first, expected);
-        assert_eq!(first.as_ptr(), second.as_ptr());
-    }
-
-    /// A connection whose first flush takes long, as compression does.
-    struct SlowSink {
-        slow: bool,
-        frames: usize,
-    }
-
-    impl Sink<Frame> for SlowSink {
-        type Error = std::convert::Infallible;
-
-        fn poll_ready(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> Poll<Result<(), Self::Error>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn start_send(mut self: std::pin::Pin<&mut Self>, _: Frame) -> Result<(), Self::Error> {
-            self.frames += 1;
-            Ok(())
-        }
-
-        fn poll_flush(
-            mut self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> Poll<Result<(), Self::Error>> {
-            if std::mem::take(&mut self.slow) {
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_close(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> Poll<Result<(), Self::Error>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn compressing_a_packed_scan_does_not_hold_up_other_connections() {
-        let data = &include_bytes!("../tests/fixtures/packed/fusion-lidar.cdr")[..];
-        let mut viewer = Relay::new(|| 0).viewer(false);
-        viewer.packed = true;
-        let mut writer = ScanWriter::new(&viewer);
-        let sending = tokio::spawn(async move {
-            let scan = Scan::new(Bytes::from_static(data), None);
-            let mut sink = SlowSink {
-                slow: true,
-                frames: 0,
-            };
-            assert!(writer.send(&mut sink, scan, "test").await);
-            assert_eq!(sink.frames, 1);
-            Instant::now()
-        });
-        let other = tokio::spawn(async {
-            for _ in 0..10 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            Instant::now()
-        });
-        let (sent_at, other_done_at) = (sending.await.unwrap(), other.await.unwrap());
-        assert!(other_done_at < sent_at);
+    async fn a_scan_that_cannot_be_packed_has_no_packed_form() {
+        let scan = Scan::new(Bytes::from_static(b"cloud"), None);
+        assert!(scan.packed(PackedBody::Compressed(1)).await.is_none());
+        assert!(scan.packed(PackedBody::Plain).await.is_none());
     }
 }

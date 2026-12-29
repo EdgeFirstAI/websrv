@@ -13,7 +13,7 @@ use edgefirst_schemas::builtin_interfaces::Time;
 use edgefirst_schemas::sensor_msgs::{PointCloud2, PointFieldView};
 use edgefirst_websrv::packed_cloud;
 use edgefirst_websrv::websocket::{
-    websocket_handler, MessageStream, PackedCompression, TopicRelays, WebSocketContext,
+    websocket_handler, MessageStream, TopicRelays, WebSocketContext,
 };
 use futures::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -37,7 +37,7 @@ struct TestContext {
     zenoh_session: zenoh::Session,
     topic_relays: Arc<TopicRelays>,
     shutdown: CancellationToken,
-    compression: PackedCompression,
+    level: u8,
 }
 
 impl WebSocketContext for TestContext {
@@ -57,8 +57,8 @@ impl WebSocketContext for TestContext {
         Some(self.shutdown.clone())
     }
 
-    fn packed_compression(&self) -> PackedCompression {
-        self.compression
+    fn packed_compression_level(&self) -> u8 {
+        self.level
     }
 }
 
@@ -69,11 +69,11 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
-        Self::with_compression(PackedCompression::default()).await
+        Self::with_level(1).await
     }
 
     /// Serves the topic route on a free loopback port.
-    async fn with_compression(compression: PackedCompression) -> Self {
+    async fn with_level(level: u8) -> Self {
         let mut config = zenoh::Config::default();
         for (key, value) in [
             ("scouting/multicast/enabled", "false"),
@@ -86,7 +86,7 @@ impl Server {
             zenoh_session: zenoh::open(config).await.expect("Failed to open Zenoh"),
             topic_relays: Arc::new(TopicRelays::new()),
             shutdown: CancellationToken::new(),
-            compression,
+            level,
         });
         let app = Router::new()
             .route("/api/rt/{*topic}", get(websocket_handler::<TestContext>))
@@ -211,6 +211,20 @@ impl Client {
     }
 }
 
+/// Returns the packed message with a plain body that `message`, one with a
+/// compressed body, stands for.
+fn inflated(message: &Message) -> Vec<u8> {
+    let Message::Binary(message) = message else {
+        panic!("expected a packed cloud, got {message:?}");
+    };
+    assert_eq!(message[..6], *b"PCPK\x01\x01");
+    let header = usize::from(u16::from_le_bytes([message[6], message[7]]));
+    let mut plain = message[..header].to_vec();
+    plain[5] = 0;
+    plain.extend(miniz_oxide::inflate::decompress_to_vec(&message[header..]).unwrap());
+    plain
+}
+
 fn cloud_of(axes: &[&str], sec: i32) -> Vec<u8> {
     let fields: Vec<_> = axes
         .iter()
@@ -245,41 +259,57 @@ fn cloud(sec: i32) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_connection_gets_the_form_it_asked_for() {
     let server = Server::start().await;
-    let mut packed = server.connect("test/a", "test/a/?format=packed").await;
+    let mut packed = [
+        server.connect("test/a", "test/a/?format=packed").await,
+        server.connect("test/a", "test/a/?format=packed").await,
+    ];
+    let target = "test/a/?format=packed&compress=false";
+    let mut uncompressed = server.connect("test/a", target).await;
     let mut plain = server.connect("test/a", "test/a/").await;
     let mut unknown = server.connect("test/a", "test/a/?format=zipped").await;
     server.publish("test/a", FUSION_LIDAR).await;
-    assert_eq!(packed.next().await, Message::binary(FUSION_LIDAR_PACKED));
+    let [first, second] = packed.each_mut();
+    let (first, second) = (first.next().await, second.next().await);
+    assert_eq!(inflated(&first), FUSION_LIDAR_PACKED);
+    assert!(first.len() < FUSION_LIDAR_PACKED.len());
+    assert_eq!(first, second);
+    let message = uncompressed.next().await;
+    assert_eq!(message, Message::binary(FUSION_LIDAR_PACKED));
     assert_eq!(plain.next().await, Message::binary(FUSION_LIDAR));
     assert_eq!(unknown.next().await, Message::binary(FUSION_LIDAR));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_stops_confirming_gets_two_scans_and_then_the_newest() {
-    let server = Server::start().await;
-    let mut client = server.connect("test/a", "test/a/?format=packed").await;
-    for sec in 1..=2 {
-        server.publish("test/a", &cloud(sec)).await;
-        assert_eq!(client.next_packed().await, sec);
-    }
-    for sec in 3..=9 {
-        server.publish("test/a", &cloud(sec)).await;
-    }
-    client.expect_silence().await;
-    client.confirm(99).await;
-    client.expect_silence().await;
+    for target in [
+        "test/a/?format=packed",
+        "test/a/?format=packed&compress=false",
+    ] {
+        let server = Server::start().await;
+        let mut client = server.connect("test/a", target).await;
+        for sec in 1..=2 {
+            server.publish("test/a", &cloud(sec)).await;
+            assert_eq!(client.next_packed().await, sec);
+        }
+        for sec in 3..=9 {
+            server.publish("test/a", &cloud(sec)).await;
+        }
+        client.expect_silence().await;
+        client.confirm(99).await;
+        client.expect_silence().await;
 
-    client.confirm(1).await;
-    assert_eq!(client.next_packed().await, 9);
-    server.publish("test/a", &cloud(10)).await;
-    client.expect_silence().await;
+        client.confirm(1).await;
+        assert_eq!(client.next_packed().await, 9);
+        server.publish("test/a", &cloud(10)).await;
+        client.expect_silence().await;
 
-    client.confirm(9).await;
-    assert_eq!(client.next_packed().await, 10);
-    server.publish("test/a", &cloud(11)).await;
-    assert_eq!(client.next_packed().await, 11);
-    server.publish("test/a", &cloud(12)).await;
-    client.expect_silence().await;
+        client.confirm(9).await;
+        assert_eq!(client.next_packed().await, 10);
+        server.publish("test/a", &cloud(11)).await;
+        assert_eq!(client.next_packed().await, 11);
+        server.publish("test/a", &cloud(12)).await;
+        client.expect_silence().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -336,7 +366,7 @@ async fn a_packed_scan_is_followed_by_its_timing() {
         .connect("test/a", "test/a/?format=packed&timing=true")
         .await;
     server.publish("test/a", FUSION_LIDAR).await;
-    assert_eq!(client.next().await, Message::binary(FUSION_LIDAR_PACKED));
+    assert_eq!(inflated(&client.next().await), FUSION_LIDAR_PACKED);
     let text = client.next().await.into_text().unwrap();
     let message: serde_json::Value = serde_json::from_str(&text).unwrap();
     let stamp = packed_cloud::stamp(FUSION_LIDAR_PACKED).unwrap();
@@ -442,19 +472,18 @@ async fn a_plain_connection_ignores_confirmations() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_packed_connection_is_compressed_unless_the_client_declines() {
+async fn only_connections_without_packed_scans_use_websocket_compression() {
     let server = Server::start().await;
     let on = Some("permessage-deflate".to_string());
     for (target, expected) in [
-        ("fusion/lidar/?format=packed", &on),
-        ("costmap/obstacles/?format=packed", &on),
-        ("fusion/lidar/?format=packed&compress=true", &on),
+        ("fusion/lidar/?format=packed", &None),
+        ("costmap/costmap/?format=packed", &None),
+        ("costmap/costmap/?format=packed&compress=true", &None),
         ("fusion/lidar/?format=packed&compress=false", &None),
         ("fusion/lidar/", &None),
         ("fusion/lidar/?format=zipped", &None),
         ("lidar/*/?format=packed", &None),
-        ("camera/h264/?format=packed", &None),
-        ("camera/jpeg/?format=packed", &None),
+        ("costmap/*/?format=packed", &on),
         ("costmap/costmap/", &on),
         ("costmap/costmap/?compress=false", &None),
     ] {
@@ -469,47 +498,15 @@ async fn a_packed_connection_is_compressed_unless_the_client_declines() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_window_setting_applies_to_packed_connections_only() {
-    let server = Server::with_compression(PackedCompression {
-        level: 2,
-        window_bits: 12,
-    })
-    .await;
-    let packed = server.agreed_compression("test/a/?format=packed").await;
-    assert_eq!(
-        packed.as_deref(),
-        Some("permessage-deflate; server_max_window_bits=12")
-    );
-    let plain = server.agreed_compression("test/a/").await;
-    assert_eq!(plain.as_deref(), Some("permessage-deflate"));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compressed_scans_arrive_intact_with_every_setting() {
-    for (level, window_bits) in [(1, 15), (1, 9), (2, 12), (9, 15)] {
-        let server = Server::with_compression(PackedCompression { level, window_bits }).await;
-        let url = format!("ws://{}/api/rt/test/a/?format=packed", server.addr);
-        let stream = TcpStream::connect(server.addr).await.unwrap();
-        let mut ws =
-            yawc::WebSocket::handshake(url.parse().unwrap(), stream, yawc::Options::default())
-                .await
-                .unwrap();
-        tokio::time::timeout(RECEIVE_TIMEOUT, async {
-            while server.ctx.topic_relays.active_subscribers() == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let ack = r#"{"ack":{"sec":1798578000,"nanosec":250000000}}"#;
-        for _ in 0..5 {
-            server.publish("test/a", FUSION_LIDAR).await;
-            let frame = tokio::time::timeout(RECEIVE_TIMEOUT, ws.next())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(&frame.payload()[..], FUSION_LIDAR_PACKED);
-            ws.send(yawc::frame::Frame::text(ack)).await.unwrap();
-        }
+async fn the_level_changes_only_the_compressed_bytes() {
+    let mut sizes = Vec::new();
+    for level in [1, 9] {
+        let server = Server::with_level(level).await;
+        let mut client = server.connect("test/a", "test/a/?format=packed").await;
+        server.publish("test/a", FUSION_LIDAR).await;
+        let message = client.next().await;
+        assert_eq!(inflated(&message), FUSION_LIDAR_PACKED);
+        sizes.push(message.len());
     }
+    assert!(sizes[1] < sizes[0], "{sizes:?}");
 }

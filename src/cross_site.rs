@@ -1,15 +1,16 @@
 // Copyright 2026 Au-Zone Technologies Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Refusal of requests a browser makes for a page of another site.
+//! Refusal of state-changing requests and WebSocket upgrades a browser makes
+//! for a page of another site.
 
 use axum::extract::{Request, State};
-use axum::http::header::{HOST, ORIGIN};
+use axum::http::header::{HOST, ORIGIN, UPGRADE};
 use axum::http::uri::Scheme;
-use axum::http::{HeaderMap, StatusCode};
-use axum::middleware::Next;
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Json, Router};
 
 /// Header a browser sets to the relation between the page that makes a
 /// request and the server.
@@ -52,15 +53,34 @@ pub fn is_cross_site(headers: &HeaderMap, scheme: &Scheme) -> bool {
         || !authority[..bare(authority)].eq_ignore_ascii_case(&host[..bare(host)])
 }
 
+/// Whether `method` can change state: any method other than `GET`, `HEAD` and
+/// `OPTIONS`.
+pub fn is_write(method: &Method) -> bool {
+    !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+/// Whether `headers` ask for an upgrade to the WebSocket protocol: an
+/// `Upgrade` header that lists `websocket`, in any case.
+pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers.get_all(UPGRADE).iter().any(|upgrade| {
+        upgrade
+            .as_bytes()
+            .split(|byte| *byte == b',')
+            .any(|protocol| protocol.trim_ascii().eq_ignore_ascii_case(b"websocket"))
+    })
+}
+
 /// Middleware that answers `403` with `{"error": "..."}` to a request for
-/// which [`is_cross_site`] holds for the scheme in its state, and passes any
-/// other request on.
+/// which [`is_cross_site`] holds for the scheme in its state and whose method
+/// [`is_write`] or which [`is_websocket_upgrade`], and passes any other
+/// request on.
 pub async fn refuse_cross_site(
     State(scheme): State<Scheme>,
     request: Request,
     next: Next,
 ) -> Response {
-    if is_cross_site(request.headers(), &scheme) {
+    let guarded = is_write(request.method()) || is_websocket_upgrade(request.headers());
+    if guarded && is_cross_site(request.headers(), &scheme) {
         let error = "requests from a page of another site are refused";
         return (
             StatusCode::FORBIDDEN,
@@ -71,9 +91,16 @@ pub async fn refuse_cross_site(
     next.run(request).await
 }
 
+/// Puts [`refuse_cross_site`], for a server reached with `scheme`, in front
+/// of every route of `router` and of its fallback.
+pub fn guard(router: Router, scheme: Scheme) -> Router {
+    router.layer(middleware::from_fn_with_state(scheme, refuse_cross_site))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderValue;
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -81,6 +108,50 @@ mod tests {
             map.insert(name, value.parse().unwrap());
         }
         map
+    }
+
+    #[test]
+    fn every_method_but_get_head_and_options_is_a_write() {
+        for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            assert!(!is_write(&method), "{method}");
+        }
+        for method in [
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::CONNECT,
+            Method::TRACE,
+            Method::from_bytes(b"PURGE").unwrap(),
+        ] {
+            assert!(is_write(&method), "{method}");
+        }
+    }
+
+    #[test]
+    fn an_upgrade_header_naming_websocket_is_a_websocket_upgrade() {
+        for upgrade in ["websocket", "WebSocket", "h2c, websocket", " websocket "] {
+            assert!(
+                is_websocket_upgrade(&headers(&[("upgrade", upgrade)])),
+                "{upgrade:?}"
+            );
+        }
+        for upgrade in ["h2c", "", "websockets", "web socket"] {
+            assert!(
+                !is_websocket_upgrade(&headers(&[("upgrade", upgrade)])),
+                "{upgrade:?}"
+            );
+        }
+        assert!(!is_websocket_upgrade(&headers(&[(
+            "connection",
+            "upgrade"
+        )])));
+        let mut other_bytes = HeaderMap::new();
+        other_bytes.insert(
+            UPGRADE,
+            HeaderValue::from_bytes(b"h2c\xff, websocket").unwrap(),
+        );
+        assert!(is_websocket_upgrade(&other_bytes));
     }
 
     #[test]

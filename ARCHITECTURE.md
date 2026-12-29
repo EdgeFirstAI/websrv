@@ -309,7 +309,7 @@ Request body of `POST /api/navigation/mode`, `application/json`:
 
 `POST` and `DELETE /api/navigation/stop` take no body; a body sent with `POST` is not read, so a stop is never refused for its form. Each answers `204` with no body, or `500` with `{"error": "..."}` when the message could not be published. The stop stays held until it is released: a client that loses its connection after `POST` leaves the robot stopped.
 
-All three routes answer `403` with `{"error": "..."}`, and publish nothing, to a request a browser makes for a page of another site. A `POST` without a body needs no preflight, so without this a page of any site open in a browser that reaches the unit could hold the stop. A request is refused when its `Sec-Fetch-Site` header is anything other than `same-origin` or `none`, or, without that header, when it has an `Origin` header whose scheme is not `https` or whose host and port differ from its `Host` header (port 443 counts as no port). A request with neither header, as a script or `curl` sends, is served.
+Like every state-changing route, these refuse a request a browser makes for a page of another site; see [Requests From Other Sites](#requests-from-other-sites).
 
 ## MCAP Management
 
@@ -1169,6 +1169,17 @@ graph LR
 **Configuration Access**:
 - System mode: Restrict to `/etc/default/` directory
 - User mode: Return in-memory WebUISettings (no filesystem access)
+
+### Requests From Other Sites
+
+websrv sends no CORS headers, so a browser already keeps a page of another site from reading its responses and from sending any request that needs a preflight, such as one with a JSON body or the `DELETE` method. A `POST` with no body, or with a form or plain-text body, needs no preflight: without a check, a page of any site open in a browser that reaches the unit could start or stop a recording or hold the navigation controller's stop. A WebSocket connection is not held to the same-origin policy at all: such a page could open `/api/rt/<topic>` and read the camera video and every other stream.
+
+Every request whose method is not `GET`, `HEAD` or `OPTIONS`, and every request with an `Upgrade` header that lists `websocket`, therefore passes `cross_site::refuse_cross_site` before its handler, on every route and on the static file fallback, in system and user mode. It answers `403` with `{"error": "..."}`, and the handler does not run, when:
+
+- the request has a `Sec-Fetch-Site` header with any value other than `same-origin` or `none`; or
+- it has no `Sec-Fetch-Site` header and has an `Origin` header whose scheme is not `https`, or whose host and port differ from its `Host` header (port 443 counts as no port), or no `Host` header.
+
+A request with neither header, as `curl`, a script or another service sends, is served, and so is every `GET` that is not a WebSocket upgrade. This is not authentication: it stops a browser being used against a unit by a page the user did not mean to give that power, and nothing else.
 
 ## Deployment Modes
 

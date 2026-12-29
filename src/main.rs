@@ -30,6 +30,7 @@ use edgefirst_websrv::{
     auth::{auth_login, auth_logout, auth_status, AuthContext},
     config::{get_config, init_config_dir, read_storage_directory, set_config},
     controller::{self, ControllerContext, ControllerPublisher},
+    cross_site,
     mcap::{list_mcap_files, mcap_downloader, McapContext},
     navigation::{clear_goal_handler, set_goal_handler, GoalPublisher, NavigationContext},
     recording::{
@@ -315,7 +316,7 @@ fn common_routes(ctx: Arc<ServerContext>) -> Router {
             post(set_goal_handler::<ServerContext>).delete(clear_goal_handler::<ServerContext>),
         )
         // Navigation: mode and operator's stop of the controller
-        .merge(controller::routes::<ServerContext>(Scheme::HTTPS))
+        .merge(controller::routes::<ServerContext>())
         .with_state(ctx)
 }
 
@@ -349,6 +350,8 @@ fn user_routes(ctx: Arc<ServerContext>) -> Router {
 }
 
 /// Assemble the full router for system or user mode, with ServeDir fallback.
+/// State-changing requests and WebSocket upgrades from pages of other sites
+/// are refused.
 fn build_router(ctx: Arc<ServerContext>, is_system: bool) -> Router {
     let docroot = ctx.args.docroot.clone();
 
@@ -381,7 +384,10 @@ fn build_router(ctx: Arc<ServerContext>, is_system: bool) -> Router {
             }
         })
     };
-    router.fallback_service(ServeDir::new(docroot).fallback(html_fallback))
+    cross_site::guard(
+        router.fallback_service(ServeDir::new(docroot).fallback(html_fallback)),
+        Scheme::HTTPS,
+    )
 }
 
 // ============================================================================

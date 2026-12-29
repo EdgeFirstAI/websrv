@@ -7,15 +7,13 @@
 //! The mode is published on [`MODE_KEY`] as a CDR `std_msgs/UInt8` and the
 //! stop on [`STOP_KEY`] as a CDR `std_msgs/Bool`.
 
-use crate::cross_site::refuse_cross_site;
 use crate::navigation::error_response;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
-use axum::http::uri::Scheme;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::{middleware, Json, Router};
+use axum::{Json, Router};
 use edgefirst_schemas::cdr::CDR_LE_HEADER;
 use log::{error, info};
 use serde::de::{self, MapAccess, Visitor};
@@ -273,18 +271,14 @@ pub async fn release_stop_handler<T: ControllerContext>(State(ctx): State<Arc<T>
 }
 
 /// Routes of the controller: `POST` [`MODE_PATH`], and `POST` and `DELETE`
-/// [`STOP_PATH`], for a server reached with `scheme`. Each answers `403` with
-/// `{"error": "..."}` to a request a browser makes for a page of another
-/// site, as [`is_cross_site`](crate::cross_site::is_cross_site) tells, and
-/// publishes nothing for it.
-pub fn routes<T: ControllerContext>(scheme: Scheme) -> Router<Arc<T>> {
+/// [`STOP_PATH`].
+pub fn routes<T: ControllerContext>() -> Router<Arc<T>> {
     Router::new()
         .route(MODE_PATH, post(set_mode_handler::<T>))
         .route(
             STOP_PATH,
             post(hold_stop_handler::<T>).delete(release_stop_handler::<T>),
         )
-        .route_layer(middleware::from_fn_with_state(scheme, refuse_cross_site))
 }
 
 #[cfg(test)]

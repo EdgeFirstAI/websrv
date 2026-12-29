@@ -289,7 +289,7 @@ Other responses to `POST`:
 
 Each request publishes one message on an application key, which the session namespace prefixes with the device hostname on the wire like the goal's. A message reaches the subscribers present when it is published and is not repeated, so a controller started afterwards has not received it.
 
-The messages of these routes are published one at a time, in the order their requests reached websrv. A message whose publication is held up holds up those behind it, and is still published after its client stops waiting for the answer, so a stop held after a release is published after that release. A request whose connection is closed before its turn publishes nothing.
+The messages of these routes are published one at a time, in the order websrv took their requests: a stop when its request arrives, a mode when its body has been read and found valid. A request that is still sending its body has no place in that order and holds up nothing. A message whose publication is held up holds up those behind it, and is still published after its client stops waiting for the answer, so a stop held after a release is published after that release. A request whose connection is closed before its turn publishes nothing.
 
 | Request | Zenoh key | Encoding | Payload |
 |---------|-----------|----------|---------|

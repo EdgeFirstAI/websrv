@@ -40,7 +40,7 @@
             page: null,
             topic: null,
             startedMs,
-            offset: null,
+            offset: { deviceMinusPageMs: null, uncertaintyMs: null, samples: 0 },
             scans: [],
             frames: { count: intervalsMs.length, intervalsMs },
             longTasks,

@@ -302,6 +302,9 @@ def measurement_rows(results):
 
         return read
 
+    def fewest(name):
+        return lambda result: min((scans[name] for scans in viewer_scans(result)), default=None)
+
     def page(read):
         return lambda result: max(
             (value for v in result["viewers"] if (value := read(v["summary"])) is not None),
@@ -309,8 +312,9 @@ def measurement_rows(results):
         )
 
     rows = [
-        ("Scans arrived", range_text(results, scan("arrived"), 0)),
-        ("Scans decoded", range_text(results, scan("decoded"), 0)),
+        ("Scans arrived", range_text(results, fewest("arrived"), 0)),
+        ("Scans decoded", range_text(results, fewest("decoded"), 0)),
+        ("Scans drawn", range_text(results, fewest("drawn"), 0)),
         ("Scans in the sensor's period", range_text(results, scan("slots"), 0)),
         ("Point cloud, Mbit/s for a viewer", range_text(results, scan("mbit_s"))),
     ]

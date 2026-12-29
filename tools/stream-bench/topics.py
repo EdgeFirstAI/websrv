@@ -10,7 +10,7 @@ import struct
 import time
 
 from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import WebSocketException
 
 RECONNECT_S = 1.0
 
@@ -87,7 +87,7 @@ class TopicTap:
                     self.connection = connection
                     async for payload in connection:
                         self._record(payload)
-            except (OSError, ConnectionClosed):
+            except (OSError, WebSocketException):
                 pass
             finally:
                 if self.connection:

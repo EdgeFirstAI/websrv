@@ -139,6 +139,11 @@ class RenderTest(unittest.TestCase):
         self.assertIn("No target applies", text)
         self.assertNotIn("## Warnings", text)
 
+    def test_counts_are_those_of_the_viewer_with_the_fewest(self):
+        result = make_result(1)
+        result["viewers"] += make_result(1, drawn=700)["viewers"]
+        self.assertIn("| Scans drawn | 700 |", report.render([result]))
+
     def test_a_run_without_viewers(self):
         text = report.render([make_result(0)])
         self.assertIn("| Rate of `odometry`, Hz | 10.00 |", text)
@@ -153,6 +158,29 @@ class RenderTest(unittest.TestCase):
         self.assertIn("4 scans arrived before", text)
         self.assertIn("100 scans have no timing", text)
         self.assertIn("ended 2 times", text)
+
+
+class PagesTest(unittest.TestCase):
+    PAGE = {"topic": "fusion/lidar", "scans": True}
+
+    def check(self, topic="fusion/lidar", started=5.0, scans=({},)):
+        page_report = {"topic": topic, "startedMs": started, "scans": list(scans)}
+        stream_bench.check_page(self.PAGE, page_report, 5.0)
+
+    def test_a_complete_report_is_accepted(self):
+        self.check()
+
+    def test_another_topic_is_refused(self):
+        with self.assertRaisesRegex(stream_bench.PageError, "lidar/points"):
+            self.check(topic="lidar/points")
+
+    def test_a_report_that_started_again_is_refused(self):
+        with self.assertRaisesRegex(stream_bench.PageError, "started again"):
+            self.check(started=9.0)
+
+    def test_a_report_without_scans_is_refused(self):
+        with self.assertRaisesRegex(stream_bench.PageError, "no scans"):
+            self.check(scans=())
 
 
 class CommandTest(unittest.TestCase):

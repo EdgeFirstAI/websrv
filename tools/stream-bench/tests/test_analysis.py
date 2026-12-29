@@ -178,6 +178,27 @@ class ScansTest(unittest.TestCase):
         summary = self.summarize(scans)
         self.assertEqual((summary["timed"], summary["arrived"]), (0, 10))
 
+    def test_values_the_page_does_not_have_are_skipped(self):
+        scans = [make_scan(START_MS + i * 100, 0) for i in range(10)]
+        scans[0]["receivedNs"] = scans[0]["writtenNs"] = None
+        scans[1]["decodedMs"] = scans[1]["drawnMs"] = None
+        scans[2]["drawnMs"] = None
+        summary = self.summarize(scans)
+        counts = {name: summary[name] for name in ("arrived", "decoded", "drawn", "timed", "slots")}
+        self.assertEqual(counts, {"arrived": 10, "decoded": 9, "drawn": 8, "timed": 9, "slots": 10})
+        self.assertEqual(summary["decode_ms"]["count"], 9)
+        self.assertEqual(summary["latency_ms"]["received_to_decoded"]["count"], 8)
+        self.assertAlmostEqual(summary["latency_ms"]["received_to_decoded"]["min"], 16, places=2)
+        self.assertEqual(summary["latency_ms"]["decoded_to_drawn"]["count"], 7)
+
+    def test_a_page_that_decodes_nothing(self):
+        scans = [make_scan(START_MS + i * 100, 0, decoded=None, drawn=None) for i in range(10)]
+        summary = self.summarize(scans)
+        self.assertEqual((summary["decoded"], summary["drawn"]), (0, 0))
+        self.assertIsNone(summary["decode_ms"])
+        self.assertIsNone(summary["latency_ms"]["received_to_decoded"])
+        self.assertEqual(summary["scans_behind"]["max"], 9)
+
     def test_no_scans(self):
         self.assertIsNone(self.summarize([]))
 

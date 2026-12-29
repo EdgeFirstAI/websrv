@@ -117,6 +117,17 @@ def page_for(arguments):
     return page and {**page, "scans": page["topic"] is not None}
 
 
+def check_page(page, report, started_ms):
+    """Raises PageError unless `report` covers the topic of `page`, has the
+    scans it needs, and started at `started_ms`."""
+    if page["topic"] and report["topic"] != page["topic"]:
+        raise PageError(f"the page showed {report['topic']}, not {page['topic']}")
+    if report["startedMs"] != started_ms:
+        raise PageError("the page started again during the run")
+    if page["scans"] and not report["scans"]:
+        raise PageError("the page received no scans")
+
+
 async def poll_offsets(viewers, offsets):
     """Appends the clock offset of each viewer to its list until cancelled."""
     while True:
@@ -130,8 +141,7 @@ async def measure_pages(viewers, taps, device, arguments):
     """Measures for the duration of a run. Returns the device's readings, what
     each viewer recorded, and the length of the measurement in seconds."""
     offsets = [[] for _ in viewers]
-    for viewer in viewers:
-        await viewer.reset()
+    starts = [await viewer.reset() for viewer in viewers]
     for tap in taps:
         tap.reset()
     started = time.monotonic()
@@ -152,6 +162,9 @@ async def measure_pages(viewers, taps, device, arguments):
             taken.append(reading)
     elapsed_s = time.monotonic() - started
     pages = [await viewer.read_report() for viewer in viewers]
+    page = page_for(arguments)
+    for (report, _), start in zip(pages, starts):
+        check_page(page, report, start)
     topic_messages = [(tap, tap.messages, tap.disconnects) for tap in taps]
     host, samples = await readings
     return host, samples, pages, offsets, topic_messages, elapsed_s
@@ -183,11 +196,6 @@ async def run_once(arguments, device, versions, repeat):
         )
         lagged = await device.lagged_messages(since_s)
 
-    for report, _ in pages:
-        if page["topic"] and report["topic"] != page["topic"]:
-            raise PageError(f"the page showed {report['topic']}, not {page['topic']}")
-        if page["scans"] and not report["scans"]:
-            raise PageError("the page received no scans")
     summaries = [
         analysis.summarize_page(report, taken, ended_ms)
         for (report, ended_ms), taken in zip(pages, offsets)

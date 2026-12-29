@@ -27,7 +27,7 @@ function sampleMemory() {
 }
 
 function bestOffset() {
-    if (samples.length === 0) return null
+    if (samples.length === 0) return { deviceMinusPageMs: null, uncertaintyMs: null, samples: 0 }
     const best = samples.reduce((a, b) => (b.roundTrip < a.roundTrip ? b : a))
     return { deviceMinusPageMs: best.offset, uncertaintyMs: best.roundTrip / 2, samples: samples.length }
 }
@@ -66,7 +66,7 @@ function onFrame(at) {
     if (previousFrame !== undefined) frames.push(at - previousFrame)
     previousFrame = at
     if (pending) {
-        pending.scan.drawnMs = performance.timeOrigin + at
+        pending.scan.drawnMs = nowMs()
         canvas.clearRect(0, 0, 800, 800)
         for (let i = 0; i < pending.points.length; i += 20) {
             canvas.fillRect(400 + 30 * pending.points[i], 400 + 30 * pending.points[i + 1], 2, 2)
@@ -78,6 +78,7 @@ function onFrame(at) {
 
 function connect(name) {
     if (socket) socket.close()
+    if (name !== topic) reset()
     topic = name
     socket = new WebSocket(`/api/rt/${name}/?compress=false&timing=true`)
     socket.binaryType = 'arraybuffer'

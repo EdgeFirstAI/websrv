@@ -24,6 +24,24 @@ class HeaderStampTest(unittest.TestCase):
 
 
 class TapTest(unittest.IsolatedAsyncioTestCase):
+    async def test_counts_a_refused_connection_and_tries_again(self):
+        attempts = []
+
+        def refuse(connection, request):
+            attempts.append(request.path)
+            return connection.respond(404, "")
+
+        topics.RECONNECT_S, before = 0.01, topics.RECONNECT_S
+        self.addCleanup(setattr, topics, "RECONNECT_S", before)
+        async with serve(lambda _: None, "127.0.0.1", 0, process_request=refuse) as server:
+            port = server.sockets[0].getsockname()[1]
+            tap = topics.TopicTap(f"http://127.0.0.1:{port}", "missing")
+            async with topics.running([tap]), asyncio.timeout(5):
+                while len(attempts) < 3:
+                    await asyncio.sleep(0.01)
+        self.assertGreaterEqual(tap.disconnects, 2)
+        self.assertEqual(tap.messages, [])
+
     async def test_records_and_connects_again(self):
         paths = []
 

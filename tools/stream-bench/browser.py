@@ -200,8 +200,10 @@ class Viewer:
         }
 
     async def reset(self):
-        """Starts a new measurement on the page."""
-        await self.evaluate("window.streamTiming.reset()")
+        """Starts a new measurement and returns its start in the page's clock."""
+        return await self.evaluate(
+            "(window.streamTiming.reset(), window.streamTiming.report().startedMs)"
+        )
 
     async def read_offset(self):
         """Returns the page's clock offset with the page time, or None."""

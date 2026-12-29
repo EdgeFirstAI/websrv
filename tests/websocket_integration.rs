@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use axum::routing::get;
 use axum::Router;
-use edgefirst_websrv::websocket::{websocket_handler, MessageStream, WebSocketContext};
+use edgefirst_websrv::websocket::{
+    websocket_handler, MessageStream, TopicRelays, WebSocketContext,
+};
 use futures::StreamExt;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -22,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 struct TestContext {
     err_stream: Arc<MessageStream>,
     zenoh_session: zenoh::Session,
+    topic_relays: Arc<TopicRelays>,
     shutdown: CancellationToken,
 }
 
@@ -32,6 +35,10 @@ impl WebSocketContext for TestContext {
 
     fn zenoh_session(&self) -> &zenoh::Session {
         &self.zenoh_session
+    }
+
+    fn topic_relays(&self) -> &Arc<TopicRelays> {
+        &self.topic_relays
     }
 
     fn shutdown_token(&self) -> Option<CancellationToken> {
@@ -49,6 +56,7 @@ async fn test_websocket_receives_zenoh_message() {
     let ctx = Arc::new(TestContext {
         err_stream: Arc::new(MessageStream::new()),
         zenoh_session: zenoh_session.clone(),
+        topic_relays: Arc::new(TopicRelays::new()),
         shutdown: CancellationToken::new(),
     });
 
@@ -114,6 +122,7 @@ async fn test_websocket_closes_when_subscriber_ends() {
     let ctx = Arc::new(TestContext {
         err_stream: Arc::new(MessageStream::new()),
         zenoh_session: zenoh_session.clone(),
+        topic_relays: Arc::new(TopicRelays::new()),
         shutdown: CancellationToken::new(),
     });
 

@@ -52,7 +52,7 @@ use edgefirst_websrv::{
         UploadContext, UploadManager,
     },
     websocket::{
-        websocket_handler, websocket_handler_errors, Broadcast, MessageStream, Scan,
+        websocket_handler, websocket_handler_errors, Broadcast, MessageStream, TopicRelays,
         WebSocketContext,
     },
 };
@@ -68,6 +68,7 @@ pub struct ServerContext {
     pub upload_manager: Arc<UploadManager>,
     pub upload_progress_stream: Arc<MessageStream>,
     pub zenoh_session: zenoh::Session,
+    pub topic_relays: Arc<TopicRelays>,
     pub shutdown_coordinator: ShutdownCoordinator,
     pub process: Mutex<Option<std::process::Child>>,
     pub topic_liveness: Arc<TopicLiveness>,
@@ -132,6 +133,10 @@ impl WebSocketContext for ServerContext {
         &self.zenoh_session
     }
 
+    fn topic_relays(&self) -> &Arc<TopicRelays> {
+        &self.topic_relays
+    }
+
     fn shutdown_token(&self) -> Option<tokio_util::sync::CancellationToken> {
         Some(self.shutdown_coordinator.token())
     }
@@ -193,7 +198,7 @@ async fn websocket_handler_uploads(
             tokio::select! {
                 msg = rx.recv() => {
                     match msg {
-                        Ok(Broadcast::Binary(data) | Broadcast::Scan(Scan { data, .. })) => {
+                        Ok(Broadcast::Binary(data)) => {
                             match tokio::time::timeout(std::time::Duration::from_secs(5), futures::SinkExt::send(&mut sink, yawc::frame::Frame::binary(data))).await {
                                 Ok(Ok(())) => {}
                                 _ => break,
@@ -459,6 +464,7 @@ async fn main() -> anyhow::Result<()> {
         upload_manager: upload_manager.clone(),
         upload_progress_stream: upload_broadcaster,
         zenoh_session: zenoh_session.clone(),
+        topic_relays: Arc::new(TopicRelays::new()),
         shutdown_coordinator: shutdown_coordinator.clone(),
         process: Mutex::new(None),
         topic_liveness,

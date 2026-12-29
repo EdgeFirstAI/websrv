@@ -53,6 +53,7 @@ cargo test --test studio_api_client
 - `navigation_goal.rs` - Goal route validation and the messages it publishes on Zenoh
 - `controller_routes.rs` - Controller mode and stop routes and the messages they publish on Zenoh
 - `websocket_timing.rs` - Timing, ping and pong messages of topic connections opened with `timing=true`, and their absence without it
+- `websocket_viewers.rs` - Several clients on one topic: the shared Zenoh subscriber, skipping to the newest point cloud, complete video, and closing
 - `cross_site.rs` - Refusal of state-changing requests and WebSocket upgrades from pages of other sites, on routes and the fallback
 
 ## Certificate Testing
@@ -250,6 +251,10 @@ python -m unittest discover -s tools/stream-bench/tests -t tools/stream-bench
 - Verify HTTPS is working first
 - Check browser console for mixed-content errors
 - Ensure certificate is accepted by browser
+
+**Point clouds are skipped**:
+- The log line `WebSocket <topic> lagged by <n> messages, replaced by newer point clouds` counts the clouds that a slow client did not get
+- A client that keeps skipping has a slower network or page than the topic's rate needs
 
 ## CI/CD Testing
 

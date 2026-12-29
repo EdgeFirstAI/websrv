@@ -10,7 +10,9 @@ use axum::routing::get;
 use axum::Router;
 use edgefirst_schemas::builtin_interfaces::Time;
 use edgefirst_schemas::sensor_msgs::{PointCloud2, PointFieldView};
-use edgefirst_websrv::websocket::{websocket_handler, MessageStream, WebSocketContext};
+use edgefirst_websrv::websocket::{
+    websocket_handler, MessageStream, TopicRelays, WebSocketContext,
+};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
@@ -29,6 +31,7 @@ const PROBE: &[u8] = b"probe";
 struct TestContext {
     err_stream: Arc<MessageStream>,
     zenoh_session: zenoh::Session,
+    topic_relays: Arc<TopicRelays>,
 }
 
 impl WebSocketContext for TestContext {
@@ -38,6 +41,10 @@ impl WebSocketContext for TestContext {
 
     fn zenoh_session(&self) -> &zenoh::Session {
         &self.zenoh_session
+    }
+
+    fn topic_relays(&self) -> &Arc<TopicRelays> {
+        &self.topic_relays
     }
 
     fn shutdown_token(&self) -> Option<CancellationToken> {
@@ -69,6 +76,7 @@ impl Connection {
             .with_state(Arc::new(TestContext {
                 err_stream: Arc::new(MessageStream::new()),
                 zenoh_session: session.clone(),
+                topic_relays: Arc::new(TopicRelays::new()),
             }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -177,8 +185,6 @@ async fn assert_plain_connection(topic_and_query: &str) {
     for payload in &scans {
         connection.send_text(r#"{"ping":1.5}"#).await;
         connection.publish(SCAN_TOPIC, payload, CLOUD_SCHEMA).await;
-    }
-    for payload in &scans {
         assert_eq!(connection.next().await, Message::binary(payload.clone()));
     }
     connection.assert_quiet().await;
@@ -205,8 +211,6 @@ async fn each_scan_is_followed_by_its_timing() {
         connection
             .publish(SCAN_TOPIC, &scan(sec, nanosec), CLOUD_SCHEMA)
             .await;
-    }
-    for &(sec, nanosec) in &stamps {
         assert_eq!(
             connection.next().await,
             Message::binary(scan(sec, nanosec)),

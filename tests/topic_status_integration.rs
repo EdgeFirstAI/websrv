@@ -14,7 +14,9 @@ use edgefirst_websrv::topics::{
     topic_status_handler, BridgeObserver, LivenessConfig, TopicLiveness, TopicStatusContext,
     TopicStatusResponse,
 };
-use edgefirst_websrv::websocket::{websocket_handler, MessageStream, WebSocketContext};
+use edgefirst_websrv::websocket::{
+    websocket_handler, MessageStream, TopicRelays, WebSocketContext,
+};
 use futures::StreamExt;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -22,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 struct TestContext {
     err_stream: Arc<MessageStream>,
     zenoh_session: zenoh::Session,
+    topic_relays: Arc<TopicRelays>,
     liveness: Arc<TopicLiveness>,
 }
 
@@ -32,6 +35,10 @@ impl WebSocketContext for TestContext {
 
     fn zenoh_session(&self) -> &zenoh::Session {
         &self.zenoh_session
+    }
+
+    fn topic_relays(&self) -> &Arc<TopicRelays> {
+        &self.topic_relays
     }
 
     fn bridge_observer(&self, topic: &str) -> Option<BridgeObserver> {
@@ -64,13 +71,22 @@ fn unique(prefix: &str) -> String {
 }
 
 async fn start_server(builtin: &[&str], config: LivenessConfig) -> Server {
-    let session = zenoh::open(zenoh::Config::default())
+    start_server_with(zenoh::Config::default(), builtin, config).await
+}
+
+async fn start_server_with(
+    zenoh_config: zenoh::Config,
+    builtin: &[&str],
+    config: LivenessConfig,
+) -> Server {
+    let session = zenoh::open(zenoh_config)
         .await
         .expect("Failed to open Zenoh session");
     let liveness = Arc::new(TopicLiveness::new(builtin, config));
     let ctx = Arc::new(TestContext {
         err_stream: Arc::new(MessageStream::new()),
         zenoh_session: session.clone(),
+        topic_relays: Arc::new(TopicRelays::new()),
         liveness: liveness.clone(),
     });
     let app = Router::new()
@@ -406,4 +422,42 @@ async fn cycle_is_not_recorded_when_every_declare_fails() {
         "a cycle with nothing to sample still completes"
     );
     shutdown.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_topic_is_not_sampled_until_its_last_client_leaves() {
+    let key = unique("watched");
+    let config = LivenessConfig {
+        refresh: Duration::from_millis(200),
+        sample_window: Duration::from_millis(100),
+        ..short_config()
+    };
+    let mut zenoh_config = zenoh::Config::default();
+    for (key, value) in [
+        ("scouting/multicast/enabled", "false"),
+        ("listen/endpoints", r#"["tcp/127.0.0.1:0"]"#),
+    ] {
+        zenoh_config.insert_json5(key, value).unwrap();
+    }
+    let server = start_server_with(zenoh_config, &[&key], config).await;
+    let url = format!("ws://{}/api/rt/{key}", server.addr);
+    let (mut first, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let (mut second, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+
+    first.close(None).await.unwrap();
+    while let Some(Ok(_)) = first.next().await {}
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    for _ in 0..60 {
+        assert_eq!(server.liveness.active_samplers(), 0);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    second.close(None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server.liveness.active_samplers() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the topic is sampled again");
 }

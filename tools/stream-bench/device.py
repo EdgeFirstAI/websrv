@@ -1,0 +1,213 @@
+# Copyright 2026 Au-Zone Technologies Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU, memory, temperature, clock speed and versions of the device."""
+
+import asyncio
+import re
+import shlex
+from pathlib import Path
+
+from analysis import spread
+
+HERE = Path(__file__).parent
+
+
+class Device:
+    """Runs shell scripts on the device over SSH, or on this machine."""
+
+    def __init__(self, ssh=None):
+        self.ssh = ssh
+
+    async def run(self, script, *args):
+        """Returns the standard output of the shell script `script`."""
+        if self.ssh:
+            remote = " ".join(["sh", "-s", "--", *(shlex.quote(str(a)) for a in args)])
+            command = ["ssh", "-o", "BatchMode=yes", self.ssh, remote]
+        else:
+            command = ["sh", "-s", "--", *(str(a) for a in args)]
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            output, errors = await process.communicate(script.encode())
+        except asyncio.CancelledError:
+            process.kill()
+            raise
+        if process.returncode:
+            reason = errors.decode(errors="replace").strip()
+            raise RuntimeError(f"{command[0]} exited with {process.returncode}: {reason}")
+        return output.decode(errors="replace")
+
+    async def sample(self, interval_s, count):
+        """Returns `count` readings taken `interval_s` seconds apart."""
+        script = (HERE / "device_sampler.sh").read_text()
+        return parse_samples(await self.run(script, interval_s, count))
+
+    async def versions(self, docroot):
+        """Returns the version of the system, of each service and of the web UI in
+        the device's directory `docroot`, by name."""
+        output = await self.run((HERE / "device_versions.sh").read_text(), docroot)
+        return dict(line.split("\t", 1) for line in output.splitlines() if "\t" in line)
+
+    async def time_s(self):
+        """Returns the device's clock in seconds since the Unix epoch."""
+        return int(await self.run("date +%s"))
+
+    async def lagged_messages(self, since_s):
+        """Returns how many messages websrv logged as skipped since `since_s`.
+
+        The count covers every topic connection. Returns None if websrv's log
+        cannot be read.
+        """
+        output = await self.run(
+            "units='-u websrv -u edgefirst-websrv'\n"
+            '[ -n "$(journalctl $units -n 1 -o cat -q 2>/dev/null)" ] || exit 0\n'
+            "echo readable\n"
+            'journalctl $units --since "@$1" -o cat -q | grep "lagged by" || true\n',
+            since_s,
+        )
+        return parse_lagged(output)
+
+
+def parse_lagged(output):
+    """Returns the messages skipped according to the output of `lagged_messages`."""
+    lines = output.splitlines()
+    if not lines or lines[0] != "readable":
+        return None
+    counts = (re.search(r"lagged by (\d+) messages", line) for line in lines[1:])
+    return sum(int(match.group(1)) for match in counts if match)
+
+
+def _parse_process(line):
+    """Returns (pid, name, CPU ticks, resident pages) from a /proc/PID/stat line."""
+    pid, rest = line.split(" (", 1)
+    name, rest = rest.rsplit(") ", 1)
+    fields = rest.split()
+    return int(pid), name, int(fields[11]) + int(fields[12]), int(fields[21])
+
+
+def _parse_section(sample, section, line):
+    fields = line.split()
+    if section == "uptime":
+        sample["uptime_s"] = float(fields[0])
+    elif section == "cpu":
+        ticks = [int(value) for value in fields[1:9]]
+        idle = ticks[3] + ticks[4]
+        sample["cpu"][fields[0]] = (sum(ticks) - idle, sum(ticks))
+    elif section == "processes":
+        pid, name, ticks, pages = _parse_process(line)
+        sample["processes"][pid] = (name, ticks, pages)
+    elif section == "memory":
+        sample["memory_kb"][fields[0].rstrip(":")] = int(fields[1])
+    elif section == "network":
+        interface, counters = line.split(":", 1)
+        sample["sent_bytes"][interface.strip()] = int(counters.split()[8])
+    elif section == "tcp" and fields[0] != "sl":
+        port = int(fields[1].rsplit(":", 1)[1], 16)
+        established = fields[3] == "01"
+        if established:
+            queued = int(fields[4].split(":")[0], 16)
+            sample["tcp"].append((port, fields[2], queued))
+    elif section == "temperature" and len(fields) == 2:
+        sample["temperature_c"][fields[0]] = int(fields[1]) / 1000
+    elif section == "clock" and len(fields) == 2:
+        sample["clock_mhz"][fields[0]] = int(fields[1]) / 1000
+
+
+def parse_samples(text):
+    """Parses the output of `device_sampler.sh`.
+
+    An unfinished last reading is left out.
+    """
+    host = {"ticks_per_s": 100, "page_bytes": 4096}
+    samples = []
+    sample, section = None, None
+    for line in text.splitlines():
+        if line.startswith("@"):
+            section = line[1:].split()[0]
+            if section == "host":
+                _, ticks, page = line.split()
+                host = {"ticks_per_s": int(ticks), "page_bytes": int(page)}
+            elif section == "sample":
+                sample = {
+                    "uptime_s": 0.0,
+                    "cpu": {},
+                    "processes": {},
+                    "memory_kb": {},
+                    "sent_bytes": {},
+                    "tcp": [],
+                    "temperature_c": {},
+                    "clock_mhz": {},
+                }
+            elif section == "end":
+                samples.append(sample)
+        elif sample is not None and line.strip():
+            _parse_section(sample, section, line)
+    return host, samples
+
+
+def summarize(host, samples, port):
+    """Summarizes the readings of one run.
+
+    CPU use of processes and cores is in percent of one core, over the whole
+    run. A process that started or ended during the run counts from its first
+    to its last reading. `tcp_queue_bytes` describes what the kernel holds
+    unacknowledged for each connection to `port`.
+    """
+    if len(samples) < 2:
+        raise ValueError("at least two readings are needed")
+    first, last = samples[0], samples[-1]
+    elapsed = last["uptime_s"] - first["uptime_s"]
+
+    ranges = {}
+    for sample in samples:
+        for pid, (name, ticks, pages) in sample["processes"].items():
+            entry = ranges.setdefault((pid, name), {"first": ticks, "rss": []})
+            entry["last"] = ticks
+            entry["rss"].append(pages * host["page_bytes"] / 1e6)
+    processes = {}
+    for (_, name), entry in ranges.items():
+        total = processes.setdefault(
+            name, {"cpu_percent": 0.0, "rss_first_mb": 0.0, "rss_last_mb": 0.0, "rss_max_mb": 0.0}
+        )
+        total["cpu_percent"] += (
+            100 * (entry["last"] - entry["first"]) / host["ticks_per_s"] / elapsed
+        )
+        total["rss_first_mb"] += entry["rss"][0]
+        total["rss_last_mb"] += entry["rss"][-1]
+        total["rss_max_mb"] += max(entry["rss"])
+
+    cores = {}
+    for name, (busy, total) in last["cpu"].items():
+        if name == "cpu" or name not in first["cpu"]:
+            continue
+        first_busy, first_total = first["cpu"][name]
+        cores[name] = 100 * (busy - first_busy) / max(1, total - first_total)
+
+    queues = [queued for sample in samples for local, _, queued in sample["tcp"] if local == port]
+    return {
+        "elapsed_s": elapsed,
+        "processes": processes,
+        "cores_percent": cores,
+        "memory_available_mb": spread(
+            [s["memory_kb"]["MemAvailable"] / 1000 for s in samples if s["memory_kb"]]
+        ),
+        "temperature_c": {
+            zone: spread([s["temperature_c"][zone] for s in samples if zone in s["temperature_c"]])
+            for zone in first["temperature_c"]
+        },
+        "clock_mhz": {
+            cpu: spread([s["clock_mhz"][cpu] for s in samples if cpu in s["clock_mhz"]])
+            for cpu in first["clock_mhz"]
+        },
+        "sent_mbit_s": {
+            name: (last["sent_bytes"][name] - sent) * 8 / 1e6 / elapsed
+            for name, sent in first["sent_bytes"].items()
+            if name in last["sent_bytes"]
+        },
+        "tcp_queue_bytes": spread(queues),
+    }

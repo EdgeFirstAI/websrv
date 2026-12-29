@@ -20,6 +20,8 @@ src/
   main.rs        # HTTP server, WebSocket handlers, API endpoints, Upload Manager
   args.rs        # Command-line argument parsing and configuration
 tests/           # Integration tests
+tools/
+  stream-bench/  # Point cloud streaming benchmark, run by hand
 websrv.default   # Default systemd EnvironmentFile with all configuration options
 NOTICE           # Third-party dependency attributions (must stay in sync with SBOM)
 sbom.json        # CycloneDX Software Bill of Materials

@@ -42,7 +42,7 @@ pnet = "0.35.0"
 rcgen = "0.14"
 regex = "1.13.1"
 serde = "1.0.229"
-serde_json = "1.0.151"
+serde_json = { version = "1.0.151", features = ["raw_value"] }
 sysinfo = "0.39.6"
 tempfile = "3.27"
 tokio = { version = "1.53.2", features = ["rt-multi-thread", "time", "io-std", "signal", "sync"] }
@@ -60,3 +60,7 @@ tokio = { version = "1.53", features = ["rt-multi-thread", "macros"] }
 tokio-tungstenite = "0.30"
 tower = { version = "0.5", features = ["util"] }
 url = "2"
+
+[[example]]
+name = "stream-bench-publisher"
+path = "tools/stream-bench/standin/publisher.rs"

@@ -1,0 +1,187 @@
+# Copyright 2026 Au-Zone Technologies Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import report
+import stream_bench
+
+
+def spread(value):
+    return {"count": 9, "min": value, "median": value, "p95": value, "max": value}
+
+
+def make_result(viewers=1, network="wired", duration=120, repeat=1, cpu=10.0, hz=10.0, **scans):
+    summary = {
+        "arrived": 1200,
+        "decoded": 1200,
+        "drawn": 1200,
+        "slots": 1200,
+        "period_ms": 100,
+        "mbit_s": 9.0,
+        "decode_ms": spread(5),
+        "timed": 1200,
+        "clock_uncertainty_ms": 1.0,
+        "latency_ms": {"received_to_decoded": spread(30)},
+        "scans_behind": spread(1),
+        "websrv_queue": spread(0),
+        "arrived_before_received": 0,
+        **scans,
+    }
+    page = {
+        "scans": summary,
+        "frames": {"per_s": 60, "interval_ms": spread(16)},
+        "long_tasks": {"count": 0, "total_ms": 0, "max_ms": 0},
+        "memory": {"first_mb": 100, "last_mb": 105, "slope_mb_per_min": 0.1, "minutes": 30},
+    }
+    return {
+        "version": 1,
+        "started": f"2026-12-29T10:0{repeat}:00-07:00",
+        "repeat": repeat,
+        "config": {
+            "source": "live",
+            "page": "lidar" if viewers else "none",
+            "viewers": viewers,
+            "network": network,
+            "browser": "demo",
+            "model": "npu",
+            "duration_s": duration,
+        },
+        "headless": False,
+        "versions": {"websrv": "4.5.0"},
+        "device": {
+            "processes": {"edgefirst-websr": {"cpu_percent": cpu, "rss_max_mb": 30}},
+            "cores_percent": {"cpu0": 50, "cpu1": 40},
+            "memory_available_mb": spread(900),
+            "temperature_c": {"cpu": spread(70)},
+            "clock_mhz": {"cpu0": spread(1800)},
+            "tcp_queue_bytes": None,
+        },
+        "lagged_messages": 0,
+        "topics": {"odometry": {"hz": hz, "disconnects": 0}},
+        "scans_seen": 1200,
+        "viewers": [{"summary": page}] * viewers,
+    }
+
+
+def verdicts(*results):
+    groups = report.group(results)
+    return {
+        row[0]: row[3] for repeats in groups.values() for row in report.target_rows(repeats, groups)
+    }
+
+
+class TargetsTest(unittest.TestCase):
+    def test_two_viewers_against_the_other_runs(self):
+        found = verdicts(
+            make_result(0, cpu=2, hz=10.0), make_result(1, cpu=26), make_result(2, cpu=37, hz=9.7)
+        )
+        self.assertEqual(found["Scans decoded in the browser"], "met")
+        self.assertEqual(found["Scan received by websrv to decoded, median"], "met")
+        self.assertEqual(found["Point cloud bandwidth for each viewer"], "met")
+        self.assertEqual(found["websrv CPU for the first viewer"], "met")
+        self.assertEqual(found["websrv CPU for the second viewer"], "missed")
+        self.assertEqual(found["Rate of `odometry`"], "missed")
+        self.assertEqual(found["Page main thread"], "not decided")
+
+    def test_without_the_other_runs_the_difference_is_not_measured(self):
+        found = verdicts(make_result(2))
+        self.assertEqual(found["websrv CPU for the first viewer"], "not measured")
+        self.assertEqual(found["Rate of `odometry`"], "not measured")
+
+    def test_without_websrv_its_cpu_is_not_measured(self):
+        results = [make_result(count) for count in (0, 1, 2)]
+        for result in results:
+            result["device"]["processes"] = {"other": {"cpu_percent": 1, "rss_max_mb": 1}}
+        self.assertEqual(verdicts(*results)["websrv CPU for the first viewer"], "not measured")
+
+    def test_scans_missing_before_websrv_do_not_decide(self):
+        self.assertEqual(
+            verdicts(make_result(2, slots=1300))["Scans decoded in the browser"], "not decided"
+        )
+        self.assertEqual(
+            verdicts(make_result(2, slots=1300, decoded=1100))["Scans decoded in the browser"],
+            "missed",
+        )
+
+    def test_a_latency_within_the_uncertainty_of_the_target_does_not_decide(self):
+        near = {"received_to_decoded": {**spread(50.5), "p95": 180}}
+        found = verdicts(make_result(2, latency_ms=near))
+        self.assertEqual(found["Scan received by websrv to decoded, median"], "not decided")
+        self.assertEqual(found["Scan received by websrv to decoded, 95th percentile"], "missed")
+
+    def test_long_decoding_misses_the_main_thread_target(self):
+        self.assertEqual(
+            verdicts(make_result(2, decode_ms=spread(9)))["Page main thread"], "missed"
+        )
+
+    def test_poor_network(self):
+        found = verdicts(make_result(1, "poor", scans_behind=spread(3), drawn=700))
+        self.assertEqual(found, {"Scans behind, at most": "missed", "Scans shown": "met"})
+
+    def test_memory_needs_a_long_run(self):
+        self.assertEqual(verdicts(make_result(1)), {})
+        found = verdicts(make_result(1, duration=1800))
+        self.assertEqual(found, {"Browser memory, last quarter against first": "met"})
+
+    def test_four_viewers_have_no_target(self):
+        self.assertEqual(verdicts(make_result(4)), {})
+
+
+class RenderTest(unittest.TestCase):
+    def test_repeats_are_combined(self):
+        text = report.render([make_result(1, repeat=i, cpu=10 * i) for i in (1, 2, 3)])
+        self.assertIn("| websrv CPU, % of one core | 20.0 (10.0 to 30.0) |", text)
+        self.assertIn("| websrv | 4.5.0 |", text)
+        self.assertIn("No target applies", text)
+        self.assertNotIn("## Warnings", text)
+
+    def test_a_run_without_viewers(self):
+        text = report.render([make_result(0)])
+        self.assertIn("| Rate of `odometry`, Hz | 10.00 |", text)
+        self.assertNotIn("Scans arrived", text)
+
+    def test_warnings(self):
+        other = make_result(1, repeat=2, arrived_before_received=4, timed=1100)
+        other["versions"] = {"websrv": "4.6.0"}
+        other["topics"]["odometry"]["disconnects"] = 2
+        text = report.render([make_result(1), other])
+        self.assertIn("same versions", text)
+        self.assertIn("4 scans arrived before", text)
+        self.assertIn("100 scans have no timing", text)
+        self.assertIn("ended 2 times", text)
+
+
+class CommandTest(unittest.TestCase):
+    RUN = (
+        "run --url https://h --local --source live --network wired --browser b --model npu".split()
+    )
+
+    def test_no_page_means_no_viewer(self):
+        arguments = stream_bench.parse_arguments([*self.RUN, "--page", "none"])
+        self.assertEqual(arguments.viewers, 0)
+        arguments = stream_bench.parse_arguments([*self.RUN, "--viewers", "0"])
+        self.assertEqual(arguments.page, "none")
+
+    def test_defaults(self):
+        arguments = stream_bench.parse_arguments(self.RUN)
+        self.assertEqual((arguments.warmup, arguments.duration, arguments.repeats), (60, 120, 3))
+
+    def test_ports(self):
+        self.assertEqual(stream_bench.url_port("https://host"), 443)
+        self.assertEqual(stream_bench.url_port("https://host:8443/"), 8443)
+
+    def test_results_are_read_from_a_directory(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            path = Path(directory)
+            result = make_result(1)
+            name = stream_bench.result_name(result)
+            self.assertEqual(name, "2026-12-29-100100_live_lidar_1v_wired_demo_npu_1.json")
+            (path / name).write_text(json.dumps(result))
+            self.assertEqual(stream_bench.load_results([path]), [result])
+            (path / "other.json").write_text("{}")
+            with self.assertRaises(ValueError):
+                stream_bench.load_results([path])

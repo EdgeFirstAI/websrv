@@ -1,0 +1,103 @@
+# Copyright 2026 Au-Zone Technologies Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+import asyncio
+import os
+import unittest
+
+import device
+
+
+def process(pid, name, ticks, pages):
+    fields = ["S", *["0"] * 10, str(ticks), "0", *["0"] * 8, str(pages), "0"]
+    return f"{pid} ({name}) {' '.join(fields)}"
+
+
+def sample(uptime, busy, websrv_ticks, sent, queued, temperature):
+    return f"""@sample
+@uptime
+{uptime} 1.0
+@cpu
+cpu  {busy} 0 0 {uptime * 200 - busy} 0 0 0 0 0 0
+cpu0 {busy} 0 0 {uptime * 100 - busy} 0 0 0 0 0 0
+cpu1 0 0 0 {uptime * 100} 0 0 0 0 0 0
+@processes
+{process(10, "edgefirst-websr", websrv_ticks, 5000)}
+{process(11, "odd) (name", 0, 10)}
+@memory
+MemTotal:        4000000 kB
+MemAvailable:    2000000 kB
+@network
+  eth0: 1 2 3 4 5 6 7 8 {sent} 10 11 12 13 14 15 16
+@tcp
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt
+   0: 00000000:01BB 00000000:0000 0A 00000000:00000000 00:00000000 00000000
+   1: 0100A8C0:01BB 0200A8C0:D431 01 {queued:08X}:00000000 01:00000014 00000000
+   2: 0100A8C0:0016 0200A8C0:D432 01 0000FFFF:00000000 01:00000014 00000000
+@temperature
+cpu-thermal {temperature}
+broken
+@clock
+cpu0 1800000
+@end
+"""
+
+
+TEXT = (
+    "@host 100 4096\n"
+    + sample(100, 1000, 50, 0, 0, 60000)
+    + sample(110, 1500, 250, 12_500_000, 65536, 71500)
+)
+
+
+class ParseTest(unittest.TestCase):
+    def test_summary(self):
+        host, samples = device.parse_samples(TEXT)
+        summary = device.summarize(host, samples, 443)
+        self.assertEqual(summary["elapsed_s"], 10)
+        self.assertEqual(set(summary["processes"]), {"edgefirst-websr", "odd) (name"})
+        self.assertAlmostEqual(summary["processes"]["edgefirst-websr"]["cpu_percent"], 20)
+        self.assertAlmostEqual(summary["processes"]["edgefirst-websr"]["rss_max_mb"], 20.48)
+        self.assertAlmostEqual(summary["cores_percent"]["cpu0"], 50)
+        self.assertAlmostEqual(summary["cores_percent"]["cpu1"], 0)
+        self.assertEqual(summary["memory_available_mb"]["min"], 2000)
+        self.assertEqual(summary["temperature_c"]["cpu-thermal"]["max"], 71.5)
+        self.assertEqual(summary["clock_mhz"]["cpu0"]["min"], 1800)
+        self.assertAlmostEqual(summary["sent_mbit_s"]["eth0"], 10)
+        self.assertEqual(summary["tcp_queue_bytes"]["count"], 2)
+        self.assertEqual(summary["tcp_queue_bytes"]["max"], 65536)
+
+    def test_an_unfinished_reading_is_left_out(self):
+        _, samples = device.parse_samples(TEXT + "@sample\n@uptime\n120 1.0\n")
+        self.assertEqual(len(samples), 2)
+
+    def test_one_reading_is_not_enough(self):
+        host, samples = device.parse_samples(TEXT)
+        with self.assertRaises(ValueError):
+            device.summarize(host, samples[:1], 443)
+
+    def test_skipped_messages(self):
+        log = "readable\nWebSocket subscriber lagged by 3 messages, skipping to latest\n"
+        self.assertEqual(device.parse_lagged(log + log.splitlines()[1]), 6)
+        self.assertEqual(device.parse_lagged("readable\n"), 0)
+        self.assertIsNone(device.parse_lagged(""))
+
+
+@unittest.skipUnless(os.path.exists("/proc/stat"), "needs Linux")
+class ScriptTest(unittest.TestCase):
+    def test_sampler_output_is_understood(self):
+        host, samples = asyncio.run(device.Device().sample(0.2, 2))
+        self.assertEqual(len(samples), 2)
+        summary = device.summarize(host, samples, 443)
+        self.assertGreater(summary["elapsed_s"], 0)
+        self.assertTrue(summary["cores_percent"])
+        self.assertGreater(summary["memory_available_mb"]["min"], 0)
+
+    def test_versions(self):
+        versions = asyncio.run(device.Device().versions(str(device.HERE / "standin")))
+        self.assertIn("kernel", versions)
+        self.assertRegex(versions["webui"], "^[0-9a-f]{12}$")
+
+    def test_a_failing_script_is_an_error(self):
+        with self.assertRaisesRegex(RuntimeError, "exited with 3: no"):
+            asyncio.run(device.Device().run("echo no >&2; exit 3"))

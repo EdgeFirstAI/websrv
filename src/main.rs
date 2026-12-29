@@ -52,7 +52,8 @@ use edgefirst_websrv::{
         UploadContext, UploadManager,
     },
     websocket::{
-        websocket_handler, websocket_handler_errors, Broadcast, MessageStream, WebSocketContext,
+        websocket_handler, websocket_handler_errors, Broadcast, MessageStream, Scan,
+        WebSocketContext,
     },
 };
 
@@ -192,7 +193,7 @@ async fn websocket_handler_uploads(
             tokio::select! {
                 msg = rx.recv() => {
                     match msg {
-                        Ok(Broadcast::Binary(data)) => {
+                        Ok(Broadcast::Binary(data) | Broadcast::Scan(Scan { data, .. })) => {
                             match tokio::time::timeout(std::time::Duration::from_secs(5), futures::SinkExt::send(&mut sink, yawc::frame::Frame::binary(data))).await {
                                 Ok(Ok(())) => {}
                                 _ => break,

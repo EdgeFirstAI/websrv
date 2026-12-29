@@ -1,0 +1,451 @@
+# Copyright 2026 Au-Zone Technologies Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tables and targets from the results of several runs."""
+
+import statistics
+
+MET = "met"
+MISSED = "missed"
+UNDECIDED = "not decided"
+NOT_MEASURED = "not measured"
+
+GOOD_NETWORKS = ("wired", "wifi")
+WEBSRV = "edgefirst-websr"
+LONG_RUN_MIN = 25
+MEMORY_GROWTH = 0.10
+
+
+def config_key(result):
+    """Returns what makes two results repeats of the same configuration."""
+    config = result["config"]
+    names = ("source", "page", "viewers", "network", "browser", "model", "duration_s")
+    return tuple(config[name] for name in names)
+
+
+def group(results):
+    """Returns the results by configuration, in the order they were made."""
+    groups = {}
+    for result in sorted(results, key=lambda result: result["started"]):
+        groups.setdefault(config_key(result), []).append(result)
+    return groups
+
+
+def median_of(results, read):
+    """Returns the median over `results` of what `read` returns, leaving out
+    None. Returns None when nothing is left."""
+    values = [value for value in map(read, results) if value is not None]
+    return statistics.median(values) if values else None
+
+
+def viewer_scans(result):
+    """Returns the scan summaries of the viewers that received scans."""
+    summaries = (viewer["summary"]["scans"] for viewer in result["viewers"])
+    return [summary for summary in summaries if summary]
+
+
+def worst(result, read):
+    """Returns the largest value that `read` finds for a viewer, or None."""
+    values = [read(scans) for scans in viewer_scans(result)]
+    values = [value for value in values if value is not None]
+    return max(values) if values else None
+
+
+def latency(result, name, statistic):
+    return worst(
+        result,
+        lambda scans: ((scans.get("latency_ms") or {}).get(name) or {}).get(statistic),
+    )
+
+
+def decoded_share(result):
+    """Returns the lowest share of the sensor's scans that a viewer decoded."""
+    shares = [scans["decoded"] / scans["slots"] for scans in viewer_scans(result)]
+    return min(shares) if shares else None
+
+
+def decoded_share_of_known(result):
+    """Returns the lowest share decoded by a viewer of the scans known to have
+    been published: those any viewer received."""
+    if not viewer_scans(result):
+        return None
+    return min(scans["decoded"] / result["scans_seen"] for scans in viewer_scans(result))
+
+
+def websrv_cpu(result):
+    """Returns websrv's CPU use in percent of one core, or None if it was not
+    running."""
+    return result["device"]["processes"].get(WEBSRV, {}).get("cpu_percent")
+
+
+def judge(value, limit):
+    if value is None:
+        return NOT_MEASURED
+    return MET if value <= limit else MISSED
+
+
+def number(value, unit="", digits=1):
+    return "-" if value is None else f"{value:.{digits}f}{unit}"
+
+
+def scans_row(results):
+    share = median_of(results, decoded_share)
+    known = median_of(results, decoded_share_of_known)
+    if share is None:
+        verdict = NOT_MEASURED
+    elif share >= 0.99:
+        verdict = MET
+    elif known < 0.99:
+        verdict = MISSED
+    else:
+        verdict = UNDECIDED
+    measured = (
+        "-"
+        if share is None
+        else f"{100 * share:.1f}% of the sensor's period, {100 * known:.1f}% of those received"
+    )
+    return "Scans decoded in the browser", "at least 99% of those published", measured, verdict
+
+
+def latency_rows(results):
+    rows = []
+    for name, statistic, limit in (("median", "median", 50), ("95th percentile", "p95", 100)):
+        value = median_of(results, lambda r: latency(r, "received_to_decoded", statistic))
+        doubt = median_of(results, lambda r: worst(r, lambda s: s.get("clock_uncertainty_ms")))
+        verdict = judge(value, limit)
+        if verdict != NOT_MEASURED and abs(value - limit) <= doubt:
+            verdict = UNDECIDED
+        measured = "-" if value is None else f"{value:.1f} ± {doubt:.1f} ms"
+        rows.append(
+            (f"Scan received by websrv to decoded, {name}", f"{limit} ms", measured, verdict)
+        )
+    return rows
+
+
+def websrv_rows(results, others):
+    """Returns the rows on websrv's CPU use of a run with two viewers."""
+    config = results[0]["config"]
+
+    def with_viewers(count):
+        for candidate in others.values():
+            other = candidate[0]["config"]
+            same = all(other[name] == config[name] for name in ("source", "model"))
+            if count:
+                same = same and all(
+                    other[name] == config[name] for name in ("page", "network", "browser")
+                )
+            if same and other["viewers"] == count:
+                return median_of(candidate, websrv_cpu)
+        return None
+
+    none, one, two = with_viewers(0), with_viewers(1), median_of(results, websrv_cpu)
+    first = None if None in (none, one) else one - none
+    second = None if None in (one, two) else two - one
+    return [
+        (
+            "websrv CPU for the first viewer",
+            "25% of one core",
+            number(first, "%"),
+            judge(first, 25),
+        ),
+        (
+            "websrv CPU for the second viewer",
+            "10% of one core",
+            number(second, "%"),
+            judge(second, 10),
+        ),
+    ]
+
+
+def rate_rows(results, others):
+    """Returns a row for each rate topic, against the run with no viewer."""
+    config = results[0]["config"]
+    idle = next(
+        (
+            candidate
+            for candidate in others.values()
+            if candidate[0]["config"]["viewers"] == 0
+            and all(candidate[0]["config"][n] == config[n] for n in ("source", "model"))
+        ),
+        [],
+    )
+    rows = []
+    for topic in results[0]["topics"]:
+
+        def read(result, topic=topic):
+            return result["topics"].get(topic, {}).get("hz")
+
+        now, before = median_of(results, read), median_of(idle, read)
+        change = None if None in (now, before) else 100 * (now - before) / before
+        measured = "-" if now is None else f"{now:.2f} Hz"
+        if change is not None:
+            measured += f", {change:+.1f}%"
+        verdict = NOT_MEASURED if change is None else judge(abs(change), 2)
+        rows.append((f"Rate of `{topic}`", "within 2% of no viewer", measured, verdict))
+    return rows
+
+
+def main_thread_row(results):
+    """Returns the row on the longest decoding: missed over 8 ms, otherwise not
+    decided."""
+    longest = median_of(results, lambda r: worst(r, lambda s: (s["decode_ms"] or {}).get("max")))
+    if longest is None:
+        verdict = NOT_MEASURED
+    else:
+        verdict = MISSED if longest > 8 else UNDECIDED
+    measured = "-" if longest is None else f"longest decoding {longest:.1f} ms"
+    return "Page main thread", "no point cloud task over 8 ms", measured, verdict
+
+
+def bandwidth_row(results):
+    value = median_of(results, lambda r: worst(r, lambda s: s["mbit_s"]))
+    return (
+        "Point cloud bandwidth for each viewer",
+        "10 Mbit/s",
+        number(value, " Mbit/s"),
+        judge(value, 10),
+    )
+
+
+def memory_row(results):
+    memories = [viewer["summary"]["memory"] for result in results for viewer in result["viewers"]]
+    growth = [memory["last_mb"] / memory["first_mb"] - 1 for memory in memories if memory]
+    value = max(growth) if growth else None
+    return (
+        "Browser memory, last quarter against first",
+        f"at most {100 * MEMORY_GROWTH:.0f}% more",
+        "-" if value is None else f"{100 * value:+.1f}%",
+        judge(value, MEMORY_GROWTH),
+    )
+
+
+def poor_network_rows(results):
+    behind = median_of(
+        results, lambda r: worst(r, lambda s: (s.get("scans_behind") or {}).get("max"))
+    )
+
+    def drawn_share(result):
+        shares = [scans["drawn"] / scans["slots"] for scans in viewer_scans(result)]
+        return min(shares) if shares else None
+
+    shown = median_of(results, drawn_share)
+    return [
+        ("Scans behind, at most", "2", number(behind, digits=0), judge(behind, 2)),
+        (
+            "Scans shown",
+            "at least 50%",
+            "-" if shown is None else f"{100 * shown:.1f}%",
+            NOT_MEASURED if shown is None else MET if shown >= 0.5 else MISSED,
+        ),
+    ]
+
+
+def target_rows(results, groups):
+    """Returns (measure, target, measured, verdict) for each target that
+    applies to a configuration."""
+    config = results[0]["config"]
+    rows = []
+    if config["viewers"] == 2 and config["network"] in GOOD_NETWORKS:
+        rows += [scans_row(results), *latency_rows(results), bandwidth_row(results)]
+        rows += websrv_rows(results, groups)
+        rows += rate_rows(results, groups)
+        rows.append(main_thread_row(results))
+    if config["viewers"] == 1 and config["network"] == "poor":
+        rows += poor_network_rows(results)
+    if config["viewers"] == 1 and config["duration_s"] >= LONG_RUN_MIN * 60:
+        rows.append(memory_row(results))
+    return rows
+
+
+def describe(config):
+    viewers = f"{config['viewers']} viewer{'' if config['viewers'] == 1 else 's'}"
+    parts = [config["source"], f"page {config['page']}", viewers, config["network"]]
+    parts += [config["browser"], f"model on {config['model']}", f"{config['duration_s']:g} s"]
+    return ", ".join(parts)
+
+
+def table(header, rows):
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    return lines + ["| " + " | ".join(row) + " |" for row in rows]
+
+
+def range_text(results, read, digits=1):
+    """Returns the median of the repeats, with their range if they differ."""
+    values = [value for value in map(read, results) if value is not None]
+    if not values:
+        return "-"
+    text = f"{statistics.median(values):.{digits}f}"
+    low, high = f"{min(values):.{digits}f}", f"{max(values):.{digits}f}"
+    return text if low == high else f"{text} ({low} to {high})"
+
+
+def hottest(result):
+    values = [zone["max"] for zone in result["device"]["temperature_c"].values() if zone]
+    return max(values) if values else None
+
+
+def slowest_clock(result):
+    values = [cpu["min"] for cpu in result["device"]["clock_mhz"].values() if cpu]
+    return min(values) if values else None
+
+
+def measurement_rows(results):
+    """Returns (measure, text) for everything a configuration recorded."""
+
+    def scan(name, statistic=None):
+        def read(result):
+            def value(scans):
+                found = scans.get(name)
+                return found.get(statistic) if statistic and found else found
+
+            return worst(result, value)
+
+        return read
+
+    def page(read):
+        return lambda result: max(
+            (value for v in result["viewers"] if (value := read(v["summary"])) is not None),
+            default=None,
+        )
+
+    rows = [
+        ("Scans arrived", range_text(results, scan("arrived"), 0)),
+        ("Scans decoded", range_text(results, scan("decoded"), 0)),
+        ("Scans in the sensor's period", range_text(results, scan("slots"), 0)),
+        ("Point cloud, Mbit/s for a viewer", range_text(results, scan("mbit_s"))),
+    ]
+    for name, text in (
+        ("stamp_to_received", "Stamp to received by websrv"),
+        ("received_to_written", "Received to written"),
+        ("written_to_arrived", "Written to arrived at the page"),
+        ("arrived_to_decoded", "Arrived to decoded"),
+        ("decoded_to_drawn", "Decoded to drawn"),
+        ("received_to_decoded", "Received by websrv to decoded"),
+        ("stamp_to_drawn", "Stamp to drawn"),
+    ):
+        middle = range_text(results, lambda r, n=name: latency(r, n, "median"))
+        high = range_text(results, lambda r, n=name: latency(r, n, "p95"))
+        rows.append((f"{text}, ms: median; 95th percentile", f"{middle}; {high}"))
+    rows += [
+        ("Clock uncertainty, ms", range_text(results, scan("clock_uncertainty_ms"), 2)),
+        ("Scans waiting in websrv, most", range_text(results, scan("websrv_queue", "max"), 0)),
+        ("Scans behind, most", range_text(results, scan("scans_behind", "max"), 0)),
+        (
+            "Messages websrv skipped, all topics",
+            range_text(results, lambda r: r["lagged_messages"], 0),
+        ),
+        (
+            "Unacknowledged bytes of a connection, most",
+            range_text(results, lambda r: (r["device"]["tcp_queue_bytes"] or {}).get("max"), 0),
+        ),
+        ("websrv CPU, % of one core", range_text(results, websrv_cpu)),
+        (
+            "All cores, % busy",
+            range_text(results, lambda r: statistics.mean(r["device"]["cores_percent"].values())),
+        ),
+        (
+            "Memory available, MB, least",
+            range_text(results, lambda r: r["device"]["memory_available_mb"]["min"], 0),
+        ),
+        ("Hottest zone, °C", range_text(results, hottest)),
+        ("Slowest clock seen, MHz", range_text(results, slowest_clock, 0)),
+        ("Frames a second", range_text(results, page(lambda s: s["frames"]["per_s"]))),
+        (
+            "Frame interval, ms: 95th percentile",
+            range_text(results, page(lambda s: (s["frames"]["interval_ms"] or {}).get("p95"))),
+        ),
+        ("Tasks over 50 ms", range_text(results, page(lambda s: s["long_tasks"]["count"]), 0)),
+        ("Longest task, ms", range_text(results, page(lambda s: s["long_tasks"]["max_ms"]))),
+        (
+            "Browser memory at the end, MB",
+            range_text(results, page(lambda s: (s["memory"] or {}).get("last_mb"))),
+        ),
+    ]
+    for topic in results[0]["topics"]:
+        text = range_text(results, lambda r, t=topic: r["topics"].get(t, {}).get("hz"), 2)
+        rows.append((f"Rate of `{topic}`, Hz", text))
+    return [row for row in rows if row[1] not in ("-", "-; -")]
+
+
+def process_rows(results):
+    names = {name for result in results for name in result["device"]["processes"]}
+
+    def reader(name, field):
+        return lambda r: r["device"]["processes"].get(name, {}).get(field)
+
+    ordered = sorted(names, key=lambda name: -(median_of(results, reader(name, "cpu_percent"))))
+    return [
+        (
+            f"`{name}`",
+            range_text(results, reader(name, "cpu_percent")),
+            range_text(results, reader(name, "rss_max_mb"), 0),
+        )
+        for name in ordered[:15]
+    ]
+
+
+def core_rows(results):
+    cores = sorted(results[0]["device"]["cores_percent"], key=lambda name: int(name[3:]))
+    return [
+        (core, range_text(results, lambda r, c=core: r["device"]["cores_percent"].get(c)))
+        for core in cores
+    ]
+
+
+def warnings(results):
+    """Returns what makes a set of results doubtful."""
+    found = []
+    versions = {tuple(sorted(result["versions"].items())) for result in results}
+    if len(versions) > 1:
+        found.append("The results were not all made with the same versions.")
+    if any(result["headless"] for result in results):
+        found.append("Some results were made without a browser window.")
+    early = sum(
+        scans.get("arrived_before_received", 0) for r in results for scans in viewer_scans(r)
+    )
+    if early:
+        found.append(
+            f"{early} scans arrived before websrv received them: the clock offset is wrong."
+        )
+    untimed = sum(scans["arrived"] - scans["timed"] for r in results for scans in viewer_scans(r))
+    if untimed:
+        found.append(f"{untimed} scans have no timing message or no clock offset.")
+    ended = sum(topic["disconnects"] for r in results for topic in r["topics"].values())
+    if ended:
+        found.append(f"The connections that measure rates ended {ended} times.")
+    return found
+
+
+def render(results):
+    """Returns the tables of `results` as markdown."""
+    groups = group(results)
+    lines = ["## Versions", ""]
+    seen = {}
+    for result in results:
+        for name, version in result["versions"].items():
+            seen.setdefault(name, {})[version] = None
+    lines += table(
+        ("Component", "Version"), [(name, "<br>".join(found)) for name, found in seen.items()]
+    )
+    if doubts := warnings(results):
+        lines += ["", "## Warnings", ""] + [f"- {doubt}" for doubt in doubts]
+    lines += ["", "## Targets", ""]
+    rows = [
+        (describe(repeats[0]["config"]), *row)
+        for repeats in groups.values()
+        for row in target_rows(repeats, groups)
+    ]
+    if rows:
+        lines += table(("Run", "Measure", "Target", "Measured", "Result"), rows)
+    else:
+        lines.append("No target applies to these runs.")
+    for repeats in groups.values():
+        lines += ["", f"## {describe(repeats[0]['config'])}", ""]
+        lines.append(f"Repeats: {len(repeats)}. Started: {repeats[0]['started']}.")
+        lines.append("")
+        lines += table(("Measure", "Median (range) of the repeats"), measurement_rows(repeats))
+        lines.append("")
+        lines += table(("Process", "CPU, % of one core", "Memory, MB"), process_rows(repeats))
+        lines.append("")
+        lines += table(("Core", "Busy, %"), core_rows(repeats))
+    return "\n".join(lines)

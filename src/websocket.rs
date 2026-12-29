@@ -7,19 +7,24 @@
 //! - Message broadcasting to WebSocket clients via tokio::sync::broadcast
 //! - Zenoh subscription integration
 //! - yawc-based WebSocket connections with RFC 7692 compression
+//! - Timing messages for point clouds on connections that ask for them
 
 use axum::extract::State;
 use axum::response::IntoResponse;
 
-use futures::{SinkExt, StreamExt};
+use futures::{Sink, SinkExt, StreamExt};
 use log::{debug, error, info, warn};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::topics::BridgeObserver;
+use edgefirst_schemas::builtin_interfaces::Time;
+use edgefirst_schemas::std_msgs::Header;
 use yawc::{
     close::CloseCode,
     frame::{Frame, OpCode},
@@ -34,15 +39,100 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Detects dead connections when no data is flowing.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Schema named in the Zenoh encoding of a point cloud.
+const POINT_CLOUD_SCHEMA: &str = "sensor_msgs/msg/PointCloud2";
+
 // ============================================================================
 // Message Types
 // ============================================================================
 
-/// WebSocket broadcast message - Binary for CDR data, Text for JSON
+/// WebSocket broadcast message - Binary for CDR data, Text for JSON, Scan for
+/// a point cloud whose connection reports timing
 #[derive(Clone)]
 pub enum Broadcast {
     Binary(Vec<u8>),
     Text(String),
+    Scan(Scan),
+}
+
+/// A point cloud and when it was taken and received.
+#[derive(Clone)]
+pub struct Scan {
+    /// CDR `sensor_msgs/msg/PointCloud2`.
+    pub data: Vec<u8>,
+    /// `header.stamp` of the cloud.
+    pub stamp: Time,
+    /// Time the sample was received, in nanoseconds since the Unix epoch.
+    pub received_ns: u64,
+}
+
+/// Text message sent after a scan.
+#[derive(Serialize)]
+struct TimingMessage {
+    timing: Timing,
+}
+
+#[derive(Serialize)]
+struct Timing {
+    sec: i32,
+    nanosec: u32,
+    received_ns: u64,
+    written_ns: u64,
+}
+
+/// Answer to a client's `ping`.
+#[derive(Serialize)]
+struct PongMessage<'a> {
+    pong: &'a RawValue,
+    device_ns: u64,
+}
+
+/// `CLOCK_REALTIME` in nanoseconds since the Unix epoch.
+fn realtime_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64)
+}
+
+/// Returns the timing message of a scan written at `written_ns`.
+fn timing_message(stamp: Time, received_ns: u64, written_ns: u64) -> String {
+    let message = TimingMessage {
+        timing: Timing {
+            sec: stamp.sec,
+            nanosec: stamp.nanosec,
+            received_ns,
+            written_ns: written_ns.max(received_ns),
+        },
+    };
+    serde_json::to_string(&message).expect("a struct of integers serializes")
+}
+
+/// Returns the answer to `text`, or `None` if it is not an object with a
+/// number as its only member, `ping`.
+fn answer_ping(text: &[u8], device_ns: u64) -> Option<String> {
+    let message: HashMap<String, &RawValue> = serde_json::from_slice(text).ok()?;
+    let ping = message.get("ping").filter(|_| message.len() == 1)?;
+    if !ping
+        .get()
+        .starts_with(|c: char| c == '-' || c.is_ascii_digit())
+    {
+        return None;
+    }
+    serde_json::to_string(&PongMessage {
+        pong: ping,
+        device_ns,
+    })
+    .ok()
+}
+
+/// Returns the `header.stamp` of `sample` if it is a point cloud.
+fn point_cloud_stamp(sample: &zenoh::sample::Sample, data: &[u8]) -> Option<Time> {
+    let encoding = sample.encoding().to_string();
+    let (_, schema) = encoding.split_once(';')?;
+    if schema != POINT_CLOUD_SCHEMA {
+        return None;
+    }
+    Header::from_cdr(data).ok().map(|header| header.stamp())
 }
 
 /// WebSocket message for topic subscription
@@ -104,6 +194,7 @@ impl MessageStream {
 /// * `global_shutdown` - Optional global shutdown token (for server-wide shutdown)
 /// * `topic` - The Zenoh topic to subscribe to
 /// * `observer` - Records each forwarded sample as a topic sighting
+/// * `timing` - Forward point clouds as [`Broadcast::Scan`]
 pub async fn zenoh_listener(
     video_stream: Arc<MessageStream>,
     session: zenoh::Session,
@@ -111,6 +202,7 @@ pub async fn zenoh_listener(
     global_shutdown: Option<CancellationToken>,
     topic: String,
     observer: Option<BridgeObserver>,
+    timing: bool,
 ) {
     let subscriber = match session.declare_subscriber(topic.clone()).await {
         Ok(sub) => sub,
@@ -152,11 +244,20 @@ pub async fn zenoh_listener(
             sample = subscriber.recv_async() => {
                 match sample {
                     Ok(sample) => {
+                        let received_ns = realtime_ns();
                         if let Some(observer) = &observer {
                             observer.observe();
                         }
                         let data = sample.payload().to_bytes().to_vec();
-                        video_stream.broadcast(Broadcast::Binary(data));
+                        let stamp = if timing {
+                            point_cloud_stamp(&sample, &data)
+                        } else {
+                            None
+                        };
+                        video_stream.broadcast(match stamp {
+                            Some(stamp) => Broadcast::Scan(Scan { data, stamp, received_ns }),
+                            None => Broadcast::Binary(data),
+                        });
                     }
                     Err(e) => {
                         debug!("Subscriber recv error for {}: {}", topic, e);
@@ -205,6 +306,14 @@ pub struct WsParams {
     /// regardless of this parameter.
     #[serde(default = "default_true")]
     pub compress: bool,
+    /// Send a timing message after each point cloud and answer pings
+    /// (default: false). Only the value `true` enables it.
+    #[serde(default, deserialize_with = "is_true")]
+    pub timing: bool,
+}
+
+fn is_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(String::deserialize(deserializer)? == "true")
 }
 
 fn default_true() -> bool {
@@ -233,6 +342,25 @@ pub(crate) fn zenoh_key_from_ws_path(topic: &str) -> String {
 // WebSocket Handlers
 // ============================================================================
 
+/// Writes `frame` to a client. Returns false if the connection failed or the
+/// client did not take the frame within [`SEND_TIMEOUT`].
+async fn send_frame<S>(sink: &mut S, frame: Frame) -> bool
+where
+    S: Sink<Frame> + Unpin,
+{
+    match tokio::time::timeout(SEND_TIMEOUT, sink.send(frame)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) => {
+            debug!("WebSocket sink error, closing");
+            false
+        }
+        Err(_) => {
+            info!("WebSocket send timeout, dropping slow client");
+            false
+        }
+    }
+}
+
 /// WebSocket handler for `/api/rt/{*topic}` routes.
 ///
 /// Creates a per-connection MessageStream, spawns a zenoh_listener, and
@@ -241,6 +369,10 @@ pub(crate) fn zenoh_key_from_ws_path(topic: &str) -> String {
 ///
 /// Supports an optional `?compress=false` query parameter to disable
 /// permessage-deflate compression for pre-compressed streams like H.264.
+///
+/// With `?timing=true`, each point cloud is followed by a text message with
+/// its stamp and the times it was received and written, and a `ping` text
+/// message is answered with a `pong` that carries the device's time.
 pub async fn websocket_handler<T: WebSocketContext>(
     ws: IncomingUpgrade,
     State(ctx): State<Arc<T>>,
@@ -277,6 +409,7 @@ pub async fn websocket_handler<T: WebSocketContext>(
 
     let zenoh_session = ctx.zenoh_session().clone();
     let global_shutdown = ctx.shutdown_token();
+    let timing = params.timing;
     let observer = ctx.bridge_observer(&topic);
 
     // The listener holds the only sender, so the receiver sees `Closed` when
@@ -295,6 +428,7 @@ pub async fn websocket_handler<T: WebSocketContext>(
             global_shutdown,
             topic,
             observer,
+            timing,
         )
         .await;
     });
@@ -316,18 +450,15 @@ pub async fn websocket_handler<T: WebSocketContext>(
                 msg = rx.recv() => {
                     match msg {
                         Ok(Broadcast::Binary(data)) => {
-                            match tokio::time::timeout(SEND_TIMEOUT, sink.send(Frame::binary(data))).await {
-                                Ok(Ok(())) => {}
-                                Ok(Err(_)) => { debug!("WebSocket sink error, closing"); break; }
-                                Err(_) => { info!("WebSocket send timeout, dropping slow client"); break; }
-                            }
+                            if !send_frame(&mut sink, Frame::binary(data)).await { break; }
                         }
                         Ok(Broadcast::Text(text)) => {
-                            match tokio::time::timeout(SEND_TIMEOUT, sink.send(Frame::text(text))).await {
-                                Ok(Ok(())) => {}
-                                Ok(Err(_)) => { debug!("WebSocket sink error, closing"); break; }
-                                Err(_) => { info!("WebSocket send timeout, dropping slow client"); break; }
-                            }
+                            if !send_frame(&mut sink, Frame::text(text)).await { break; }
+                        }
+                        Ok(Broadcast::Scan(Scan { data, stamp, received_ns })) => {
+                            if !send_frame(&mut sink, Frame::binary(data)).await { break; }
+                            let message = timing_message(stamp, received_ns, realtime_ns());
+                            if !send_frame(&mut sink, Frame::text(message)).await { break; }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             warn!("WebSocket subscriber lagged by {n} messages, skipping to latest");
@@ -349,6 +480,11 @@ pub async fn websocket_handler<T: WebSocketContext>(
                         None => {
                             debug!("WebSocket stream ended (None)");
                             break;
+                        }
+                        Some(frame) if timing && frame.opcode() == OpCode::Text => {
+                            if let Some(pong) = answer_ping(frame.payload(), realtime_ns()) {
+                                if !send_frame(&mut sink, Frame::text(pong)).await { break; }
+                            }
                         }
                         Some(_) => {}
                     }
@@ -403,7 +539,7 @@ pub async fn websocket_handler_errors<T: WebSocketContext>(
             tokio::select! {
                 msg = rx.recv() => {
                     match msg {
-                        Ok(Broadcast::Binary(data)) => {
+                        Ok(Broadcast::Binary(data) | Broadcast::Scan(Scan { data, .. })) => {
                             match tokio::time::timeout(SEND_TIMEOUT, sink.send(Frame::binary(data))).await {
                                 Ok(Ok(())) => {}
                                 _ => break,
@@ -480,6 +616,18 @@ mod tests {
         assert!(!is_incompressible_topic("costmap/costmap"));
         assert!(!is_incompressible_topic("radar/targets"));
         assert!(!is_incompressible_topic("model/info"));
+    }
+
+    #[test]
+    fn written_time_is_never_before_received_time() {
+        let stamp = Time {
+            sec: -1,
+            nanosec: 5,
+        };
+        assert_eq!(
+            timing_message(stamp, 20, 10),
+            r#"{"timing":{"sec":-1,"nanosec":5,"received_ns":20,"written_ns":20}}"#
+        );
     }
 
     #[test]

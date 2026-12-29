@@ -162,6 +162,7 @@ class ScriptTest(unittest.TestCase):
                 {
                     "camera": ("loaded", 0, program),
                     "edgefirst-planner": ("loaded", 0, program),
+                    "planner": ("loaded", 0, "/usr/bin/other"),
                     "edgefirst-model": ("masked", 0, program),
                     "fusion": ("loaded", 0, Path(directory, "missing")),
                 },

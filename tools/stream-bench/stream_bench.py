@@ -158,7 +158,7 @@ async def poll_offsets(viewers, offsets):
 
 async def measure_pages(viewers, taps, device, arguments):
     """Measures for the duration of a run. Returns the device's readings, what
-    each viewer recorded, and the length of the measurement in seconds."""
+    each viewer recorded, and a summary of each tap's topic."""
     offsets = [[] for _ in viewers]
     starts = [await viewer.reset() for viewer in viewers]
     for tap in taps:
@@ -179,14 +179,20 @@ async def measure_pages(viewers, taps, device, arguments):
     for viewer, taken in zip(viewers, offsets):
         if reading := await viewer.read_offset():
             taken.append(reading)
-    elapsed_s = time.monotonic() - started
+    ended = time.monotonic()
+    topic_rows = {
+        tap.topic: {
+            **analysis.summarize_topic(tap.messages, 1000 * started, 1000 * ended),
+            "disconnects": tap.disconnects,
+        }
+        for tap in taps
+    }
     pages = [await viewer.read_report() for viewer in viewers]
     page = page_for(arguments)
     for (report, _), start in zip(pages, starts):
         check_page(page, report, start)
-    topic_messages = [(tap, tap.messages, tap.disconnects) for tap in taps]
     host, samples = await readings
-    return host, samples, pages, offsets, topic_messages, elapsed_s
+    return host, samples, pages, offsets, topic_rows
 
 
 async def run_once(arguments, device, versions, repeat):
@@ -211,7 +217,7 @@ async def run_once(arguments, device, versions, repeat):
 
         await asyncio.sleep(arguments.warmup)
         since_s = await device.time_s()
-        host, samples, pages, offsets, topic_messages, elapsed_s = await measure_pages(
+        host, samples, pages, offsets, topic_rows = await measure_pages(
             viewers, taps, device, arguments
         )
         lagged = await device.lagged_messages(since_s)
@@ -247,10 +253,7 @@ async def run_once(arguments, device, versions, repeat):
         "versions": versions,
         "device": device_module.summarize(host, samples, url_port(arguments.url)),
         "lagged_messages": lagged,
-        "topics": {
-            tap.topic: {**analysis.summarize_topic(messages, elapsed_s), "disconnects": ended}
-            for tap, messages, ended in topic_messages
-        },
+        "topics": topic_rows,
         "scans_seen": len(seen),
         "viewers": [
             {"summary": summary, "report": report, "offsets": taken, "endedMs": ended_ms}
@@ -298,11 +301,11 @@ async def command_topics(arguments):
             tap.reset()
         started = time.monotonic()
         await asyncio.sleep(arguments.duration)
-        elapsed_s = time.monotonic() - started
+        ended = time.monotonic()
         rows = {
             tap.topic: {
-                **analysis.summarize_topic(tap.messages, elapsed_s),
-                "wire_mbit_s": tap.total_wire_bytes() * 8 / 1e6 / elapsed_s,
+                **analysis.summarize_topic(tap.messages, 1000 * started, 1000 * ended),
+                "wire_mbit_s": tap.total_wire_bytes() * 8 / 1e6 / (ended - started),
             }
             for tap in taps
         }

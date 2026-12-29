@@ -1,6 +1,7 @@
 # Copyright 2026 Au-Zone Technologies Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import contextlib
 import io
 import json
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import report
 import stream_bench
+import topics
 
 
 def spread(value):
@@ -118,6 +120,30 @@ class TargetsTest(unittest.TestCase):
         found = verdicts(make_result(2, latency_ms=near))
         self.assertEqual(found["Scan received by websrv to decoded, median"], "not decided")
         self.assertEqual(found["Scan received by websrv to decoded, 95th percentile"], "missed")
+
+    def test_the_uncertainty_of_every_repeat_counts(self):
+        name = "Scan received by websrv to decoded, median"
+        results = [
+            make_result(
+                2,
+                repeat=i,
+                latency_ms={"received_to_decoded": spread(value)},
+                clock_uncertainty_ms=doubt,
+            )
+            for i, (value, doubt) in enumerate(((10, 0.1), (49, 10), (100, 0.1)))
+        ]
+        self.assertEqual(verdicts(*results)[name], "not decided")
+        self.assertIn("49.0 ± 10.0 ms", report.latency_rows(results)[0])
+
+    def test_runs_of_another_length_are_not_compared(self):
+        long = [make_result(count, duration=1800, cpu=1, hz=5) for count in (0, 1)]
+        found = verdicts(*long, make_result(2, cpu=30))
+        self.assertEqual(found["websrv CPU for the second viewer"], "not measured")
+        self.assertEqual(found["Rate of `odometry`"], "not measured")
+        short = [make_result(0, cpu=2), make_result(1, cpu=25)]
+        found = verdicts(*long, *short, make_result(2, cpu=30))
+        self.assertEqual(found["websrv CPU for the second viewer"], "met")
+        self.assertEqual(found["Rate of `odometry`"], "met")
 
     def test_long_decoding_misses_the_main_thread_target(self):
         self.assertEqual(
@@ -251,6 +277,25 @@ class PagesTest(unittest.TestCase):
     def test_a_report_without_scans_is_refused(self):
         with self.assertRaisesRegex(stream_bench.PageError, "no scans"):
             self.check(scans=())
+
+
+class MeasureTest(unittest.IsolatedAsyncioTestCase):
+    async def test_messages_after_the_end_do_not_count(self):
+        tap = topics.TopicTap("http://localhost", "odometry")
+
+        class Device:
+            async def sample(self, interval, count):
+                await asyncio.sleep(0.05)
+                tap._record(bytes(100))
+                await asyncio.sleep(0.15)
+                tap._record(bytes(100))
+                return {}, []
+
+        arguments = stream_bench.parse_arguments([*CommandTest.RUN, "--page", "none"])
+        arguments.duration = 0.1
+        *_, rows = await stream_bench.measure_pages([], [tap], Device(), arguments)
+        self.assertEqual(len(tap.messages), 2)
+        self.assertEqual(rows["odometry"]["messages"], 1)
 
 
 class CommandTest(unittest.TestCase):

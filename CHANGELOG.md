@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - edgefirst-schemas 4.2 dependency, which encodes the goal message.
 - `/api/rt/<topic>?timing=true` reports when websrv handled each point cloud. After each message whose Zenoh encoding names the schema `sensor_msgs/msg/PointCloud2`, websrv sends the text message `{"timing":{"sec","nanosec","received_ns","written_ns"}}` with the cloud's stamp and the device times at which it was received from Zenoh and written to the connection. On such a connection, on any topic, `{"ping":<number>}` is answered with `{"pong":<the same number>,"device_ns"}`, at most 4 times a second; text over 256 bytes is ignored. Connections without the parameter are unchanged.
 - `tools/stream-bench/` measures a point cloud's trip from websrv to the screen, with the load on the device and the browser, and compares the results with the streaming targets.
+- `/api/rt/<topic>?format=packed` sends each point cloud in a packed form: positions as differences of 16-bit steps of 2 mm, or more for a cloud that reaches beyond 65 m, and every value split into its bytes. Such a connection is compressed unless `compress=false` is given. The client confirms each cloud with `{"ack":{"sec","nanosec"}}`; while two are unconfirmed websrv sends no other, and then continues with the newest. A cloud is packed once for all connections. A cloud that can't be packed is sent as published. Connections without the parameter, and paths with a wildcard, are unchanged.
+- `--packed-compression-level` (`PACKED_COMPRESSION_LEVEL`) and `--packed-compression-window` (`PACKED_COMPRESSION_WINDOW`) set the deflate level and window of connections with packed point clouds.
+- `tools/pack-timing/` times the packing and compression of recorded point clouds on one core.
 
 ### Changed
 

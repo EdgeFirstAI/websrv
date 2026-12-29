@@ -208,7 +208,7 @@ In `serve_viewer`, the loop of a connection, the queue, the waiting clouds (`Wai
 
 ### Stream Timing
 
-A connection to `/api/rt/<topic>` opened with `?timing=true` also carries text messages. Every other value of `timing` is ignored. Without `timing=true` a connection carries only the topic's payloads, and text from the client is ignored.
+A connection to `/api/rt/<topic>` opened with `?timing=true` also carries text messages. Every other value of `timing` is ignored. Without `timing=true` a connection carries only the topic's payloads, and text from the client is ignored, except for the confirmations of [Packed Point Clouds](#packed-point-clouds).
 
 | Message | Direction | When |
 |---|---|---|
@@ -219,13 +219,42 @@ A connection to `/api/rt/<topic>` opened with `?timing=true` also carries text m
 - A point cloud is a sample whose Zenoh encoding names the schema `sensor_msgs/msg/PointCloud2`. Other topics get pongs and no timing. A cloud whose header cannot be read is forwarded without timing.
 - `sec` and `nanosec` are the cloud's `header.stamp`. `received_ns` is when the sample came from Zenoh, the same for every connection to the topic, and `written_ns` when the write of its binary message returned, never before `received_ns`. A cloud that the connection skipped gets no timing.
 - `received_ns`, `written_ns` and `device_ns` are `CLOCK_REALTIME` in nanoseconds since the Unix epoch, the clock the services stamp with.
-- A client message that is not an object with a number as its only member, `ping`, gets no answer, and neither does one longer than 256 bytes.
+- A ping is an object with a number as its only member, `ping`. Any other client message gets no answer, and neither does one longer than 256 bytes.
 - At most 4 pings a second are answered on a connection. The rest are ignored.
 - The client finds the offset between its clock and the device's from the ping's round trip.
 
 The relay reads the clock and the stamp once for each cloud, and only while at least one of its connections has `timing=true`. The connection's task writes the payload and then the timing message.
 
 `tools/stream-bench/` uses these messages to measure a cloud's trip from websrv to the screen.
+
+### Packed Point Clouds
+
+A connection to `/api/rt/<topic>` opened with `?format=packed` gets each point cloud in a smaller form that also compresses well. Every other value of `format` is ignored, and so is the parameter on a path with a wildcard. Other messages of the topic are sent as published. A point cloud is told apart as in [Stream Timing](#stream-timing), and the two parameters can be combined.
+
+**The message** starts with `PCPK`, which no CDR message does. Everything in it is little-endian. The header holds the stamp, the number of points, the size of a position step, the frame name, and the type, count and name of each field other than `x`, `y` and `z`. `src/packed_cloud/mod.rs` gives its layout. The body holds:
+
+- `x`, `y` and `z` as whole steps in 16 bits. A step is 2 mm, which reaches 65.534 m, and doubles until it covers the farthest point. Each value is stored as the difference from the point before, with the sign in the lowest bit. A point with a coordinate that is not finite is -32768 on all three axes.
+- Every other field unchanged, in the order of the cloud.
+- Each value split into its bytes: the low bytes of all points first, then the next bytes, and so on.
+
+A cloud is sent as published if it has no `x`, `y` and `z` of type `FLOAT32`, if the header can't hold its fields, or if it reaches so far that the step does not fit in 32 bits. The connection logs the first one.
+
+**Packed once.** A cloud is packed when the first connection takes it, on a thread for blocking work, and every other connection sends the same bytes. A cloud that no packed connection takes is never packed. The NEON version gives the same bytes as the scalar one, which other processors use.
+
+**Compression.** A packed connection uses permessage-deflate unless it is opened with `compress=false`, also on the point cloud topics that are otherwise sent without it. `--packed-compression-level` and `--packed-compression-window` set its level and window. Each connection compresses on its own. The compression runs in the connection's task under `block_in_place`, so the runtime moves the thread's other connections to another thread meanwhile.
+
+**Confirmation.** After decoding a packed cloud, the client sends its stamp:
+
+```json
+{"ack":{"sec":1798578000,"nanosec":250000000}}
+```
+
+- At most two packed clouds are written to a connection and not confirmed (`MAX_UNCONFIRMED`). While two are, no cloud is sent, and the newest one waits as described in [Topic Relays](#topic-relays). Other messages, pongs and pings are not held back.
+- A confirmation also covers every cloud written before the one it names. A stamp that is not waiting for confirmation is ignored.
+- A cloud sent as published needs no confirmation.
+- Confirmations don't count against the limit on pings.
+
+The confirmations limit what waits in the operating system's send buffer and in the network, which the relay can't replace.
 
 ### Topic Availability
 
@@ -1071,6 +1100,8 @@ Example not-found body (404):
 | `--mirror` | bool | true | Mirror video horizontally |
 | `--storage-path` | String | `.` | MCAP storage directory |
 | `--config-dir` | PathBuf | `/etc/default` | Service configuration directory |
+| `--packed-compression-level` | u8 | `1` | Deflate level of connections with packed point clouds, 1 to 9 |
+| `--packed-compression-window` | u8 | `15` | Deflate window of those connections as a power of two bytes, 9 to 15 |
 
 ## Security Architecture
 
@@ -1588,6 +1619,8 @@ Auto-detection is based on the topic name containing `h264`, `jpeg` or `lidar`
 (which covers `lidar/points`, `lidar/clusters` and `fusion/lidar`). Clients
 can also explicitly disable compression with the `?compress=false` query parameter.
 
+Connections with [packed point clouds](#packed-point-clouds) are compressed on point cloud topics too.
+
 ### Deployment Checklist
 
 For a system integrator deploying websrv on a new platform:
@@ -1665,7 +1698,8 @@ For a system integrator deploying websrv on a new platform:
 | File | Primary Responsibilities |
 |------|-------------------------|
 | `src/main.rs` | HTTP server, WebSocket handlers, API endpoints, Upload Manager |
-| `src/websocket.rs` | Topic connections, shared Zenoh subscribers, stream timing |
+| `src/websocket.rs` | Topic connections, shared Zenoh subscribers, stream timing, confirmations |
+| `src/packed_cloud/` | Packed form of point clouds: a scalar and a NEON version |
 | `src/args.rs` | Command-line argument parsing, configuration conversion |
 
 ### External Dependencies

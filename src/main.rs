@@ -52,8 +52,8 @@ use edgefirst_websrv::{
         UploadContext, UploadManager,
     },
     websocket::{
-        websocket_handler, websocket_handler_errors, Broadcast, MessageStream, TopicRelays,
-        WebSocketContext,
+        websocket_handler, websocket_handler_errors, Broadcast, MessageStream, PackedCompression,
+        TopicRelays, Upgrade, WebSocketContext,
     },
 };
 
@@ -144,6 +144,13 @@ impl WebSocketContext for ServerContext {
     fn bridge_observer(&self, topic: &str) -> Option<BridgeObserver> {
         self.topic_liveness.bridge(topic)
     }
+
+    fn packed_compression(&self) -> PackedCompression {
+        PackedCompression {
+            level: self.args.packed_compression_level,
+            window_bits: self.args.packed_compression_window,
+        }
+    }
 }
 
 impl TopicStatusContext for ServerContext {
@@ -170,7 +177,7 @@ impl ControllerContext for ServerContext {
 
 /// WebSocket handler for `/ws/uploads` — forwards from upload_progress_stream.
 async fn websocket_handler_uploads(
-    ws: yawc::IncomingUpgrade,
+    Upgrade(ws): Upgrade,
     State(ctx): State<Arc<ServerContext>>,
 ) -> impl IntoResponse {
     let options = yawc::Options::default().with_compression_level(yawc::CompressionLevel::fast());

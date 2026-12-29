@@ -9,9 +9,13 @@
 //! - Delivery of the newest point cloud to connections that fall behind
 //! - yawc-based WebSocket connections with RFC 7692 compression
 //! - Timing messages for point clouds on connections that ask for them
+//! - Packed point clouds, which the client confirms, on connections that ask
+//!   for them
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 
 use futures::{Sink, SinkExt, Stream, StreamExt};
@@ -21,10 +25,14 @@ use serde_json::value::RawValue;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, watch};
+use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::{broadcast, watch, OnceCell};
+use tokio::time::error::Elapsed;
 use tokio_util::sync::CancellationToken;
 
+use crate::packed_cloud;
 use crate::topics::BridgeObserver;
 use edgefirst_schemas::builtin_interfaces::Time;
 use edgefirst_schemas::std_msgs::Header;
@@ -62,6 +70,10 @@ const MAX_SCAN_KEYS: usize = 16;
 /// skipped.
 const SKIP_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Most packed point clouds written to a connection that the client has not
+/// confirmed.
+const MAX_UNCONFIRMED: usize = 2;
+
 /// Schema named in the Zenoh encoding of a point cloud.
 const POINT_CLOUD_SCHEMA: &str = "sensor_msgs/msg/PointCloud2";
 
@@ -81,8 +93,32 @@ pub enum Broadcast {
 struct Scan {
     /// CDR `sensor_msgs/msg/PointCloud2`.
     data: Bytes,
+    /// The packed form, made when a viewer first asks for it. Holds `None` if
+    /// the cloud can't be packed.
+    packed: Arc<OnceCell<Option<Bytes>>>,
     /// `None` if no viewer asked for timing or the header cannot be read.
     receipt: Option<Receipt>,
+}
+
+impl Scan {
+    fn new(data: Bytes, receipt: Option<Receipt>) -> Self {
+        Self {
+            data,
+            packed: Arc::default(),
+            receipt,
+        }
+    }
+
+    /// Returns the packed form of the cloud, or `None` if it can't be packed.
+    /// Every viewer gets the same bytes.
+    async fn packed(&self) -> Option<Bytes> {
+        let pack = || async {
+            let data = self.data.clone();
+            let packed = tokio::task::spawn_blocking(move || packed_cloud::pack(&data));
+            packed.await.ok().flatten().map(Bytes::from)
+        };
+        self.packed.get_or_init(pack).await.clone()
+    }
 }
 
 /// When a point cloud was taken and received.
@@ -135,18 +171,45 @@ fn timing_message(stamp: Time, received_ns: u64, written_ns: u64) -> String {
     serde_json::to_string(&message).expect("a struct of integers serializes")
 }
 
-/// Returns the number of a client's ping, or `None` if `text` is longer than
-/// [`MAX_CLIENT_TEXT`] or is not an object with a number as its only member,
-/// `ping`.
-fn ping_number(text: &[u8]) -> Option<&RawValue> {
+/// A text message from a client.
+#[derive(Debug)]
+enum ClientMessage {
+    /// Asks for a pong with the same number.
+    Ping(Box<RawValue>),
+    /// Confirms the packed point cloud with this stamp.
+    Ack(Time),
+}
+
+/// Stamp in a client's `ack`.
+#[derive(Deserialize)]
+struct Stamp {
+    sec: i32,
+    nanosec: u32,
+}
+
+/// Returns the message in `text`, or `None` if it is longer than
+/// [`MAX_CLIENT_TEXT`] or is not an object with a valid `ping` or `ack` as its
+/// only member.
+fn client_message(text: &[u8]) -> Option<ClientMessage> {
     if text.len() > MAX_CLIENT_TEXT {
         return None;
     }
-    let message: HashMap<String, &RawValue> = serde_json::from_slice(text).ok()?;
-    let ping = *message.get("ping").filter(|_| message.len() == 1)?;
-    ping.get()
-        .starts_with(|c: char| c == '-' || c.is_ascii_digit())
-        .then_some(ping)
+    let members: HashMap<String, Box<RawValue>> = serde_json::from_slice(text).ok()?;
+    if members.len() != 1 {
+        return None;
+    }
+    let (name, value) = members.into_iter().next()?;
+    match name.as_str() {
+        "ping" => value
+            .get()
+            .starts_with(|c: char| c == '-' || c.is_ascii_digit())
+            .then_some(ClientMessage::Ping(value)),
+        "ack" => {
+            let Stamp { sec, nanosec } = serde_json::from_str(value.get()).ok()?;
+            Some(ClientMessage::Ack(Time { sec, nanosec }))
+        }
+        _ => None,
+    }
 }
 
 /// Returns the answer to the ping with the number `ping`.
@@ -176,6 +239,30 @@ impl PongLimit {
             self.sent.pop_front();
         }
         self.sent.push_back(now);
+    }
+}
+
+/// The packed point clouds that a client has not confirmed, oldest first.
+#[derive(Default)]
+struct Unconfirmed(VecDeque<Time>);
+
+impl Unconfirmed {
+    /// Returns whether another cloud may be sent.
+    fn has_room(&self) -> bool {
+        self.0.len() < MAX_UNCONFIRMED
+    }
+
+    /// Records a cloud sent with `stamp`.
+    fn record(&mut self, stamp: Time) {
+        self.0.push_back(stamp);
+    }
+
+    /// Confirms the oldest cloud with `stamp` and every cloud sent before it.
+    /// A stamp that isn't waiting changes nothing.
+    fn confirm(&mut self, stamp: Time) {
+        if let Some(index) = self.0.iter().position(|sent| *sent == stamp) {
+            self.0.drain(..=index);
+        }
     }
 }
 
@@ -304,6 +391,7 @@ impl Relay {
                 skipped: 0,
             },
             timing,
+            packed: false,
         }
     }
 
@@ -360,7 +448,7 @@ impl Relay {
                     let stamp = Header::from_cdr(&data[..]).ok()?.stamp();
                     Some(Receipt { stamp, received_ns })
                 });
-            let scan = Scan { data, receipt };
+            let scan = Scan::new(data, receipt);
             if let Some(latest) = latest.iter_mut().find(|latest| latest.key == key) {
                 latest.sequence += 1;
                 latest.scan = scan;
@@ -404,6 +492,8 @@ struct Viewer {
     scans: WaitingScans,
     /// Set if the connection reports timing.
     timing: Option<TimedViewer>,
+    /// True if the connection gets point clouds in their packed form.
+    packed: bool,
 }
 
 /// A connection's position in the point clouds of one Zenoh key.
@@ -659,6 +749,40 @@ pub trait WebSocketContext: Send + Sync + 'static {
     fn bridge_observer(&self, _topic: &str) -> Option<BridgeObserver> {
         None
     }
+    /// Returns how connections with packed point clouds are compressed.
+    fn packed_compression(&self) -> PackedCompression {
+        PackedCompression::default()
+    }
+}
+
+/// How permessage-deflate compresses a connection with packed point clouds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackedCompression {
+    /// Deflate level, from 1, the fastest, to 9.
+    pub level: u8,
+    /// Size of the window as a power of two, from 9 to 15.
+    pub window_bits: u8,
+}
+
+impl Default for PackedCompression {
+    fn default() -> Self {
+        Self {
+            level: 1,
+            window_bits: 15,
+        }
+    }
+}
+
+impl PackedCompression {
+    fn options(self) -> Options {
+        let options = Options::default()
+            .with_compression_level(yawc::CompressionLevel::new(self.level.into()));
+        if self.window_bits < 15 {
+            options.with_server_max_window_bits(self.window_bits)
+        } else {
+            options
+        }
+    }
 }
 
 // ============================================================================
@@ -678,6 +802,14 @@ pub struct WsParams {
     /// (default: false). Only the value `true` enables it.
     #[serde(default, deserialize_with = "is_true")]
     pub timing: bool,
+    /// Send point clouds in their packed form (default: false). Only the value
+    /// `packed` enables it.
+    #[serde(default, rename = "format", deserialize_with = "is_packed")]
+    pub packed: bool,
+}
+
+fn is_packed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(String::deserialize(deserializer)? == "packed")
 }
 
 fn is_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
@@ -691,10 +823,12 @@ fn default_true() -> bool {
 /// Returns true if the topic is sent without permessage-deflate: H.264 video,
 /// JPEG images, and LiDAR and obstacle point clouds.
 fn is_incompressible_topic(topic: &str) -> bool {
-    topic.contains("h264")
-        || topic.contains("jpeg")
-        || topic.contains("lidar")
-        || topic.contains("costmap/obstacles")
+    is_image_topic(topic) || topic.contains("lidar") || topic.contains("costmap/obstacles")
+}
+
+/// Returns true if the topic holds H.264 video or JPEG images.
+fn is_image_topic(topic: &str) -> bool {
+    topic.contains("h264") || topic.contains("jpeg")
 }
 
 /// Maps `/api/rt/{*topic}` path remainder to a Zenoh application key.
@@ -710,13 +844,55 @@ pub(crate) fn zenoh_key_from_ws_path(topic: &str) -> String {
 // WebSocket Handlers
 // ============================================================================
 
+/// A WebSocket upgrade in which the client's hint that it can use a smaller
+/// window is left unanswered.
+pub struct Upgrade(pub IncomingUpgrade);
+
+impl<S: Sync> FromRequestParts<S> for Upgrade {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, StatusCode> {
+        remove_client_window(&mut parts.headers);
+        IncomingUpgrade::from_request_parts(parts, state)
+            .await
+            .map(Self)
+    }
+}
+
+/// Removes `client_max_window_bits` from the client's compression offer.
+fn remove_client_window(headers: &mut HeaderMap) {
+    let Some(offer) = headers
+        .get(header::SEC_WEBSOCKET_EXTENSIONS)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return;
+    };
+    let is_client_window = |parameter: &str| {
+        let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+        name.trim() == "client_max_window_bits"
+            && value.trim().bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let kept: Vec<_> = offer
+        .split(';')
+        .filter(|parameter| !is_client_window(parameter))
+        .collect();
+    if let Ok(offer) = HeaderValue::from_str(&kept.join(";")) {
+        headers.insert(header::SEC_WEBSOCKET_EXTENSIONS, offer);
+    }
+}
+
 /// Writes `frame` to a client. Returns false if the connection failed or the
 /// client did not take the frame within [`SEND_TIMEOUT`].
 async fn send_frame<S>(sink: &mut S, frame: Frame) -> bool
 where
     S: Sink<Frame> + Unpin,
 {
-    match tokio::time::timeout(SEND_TIMEOUT, sink.send(frame)).await {
+    sent(tokio::time::timeout(SEND_TIMEOUT, sink.send(frame)).await)
+}
+
+/// Returns whether a write succeeded, and logs why it didn't.
+fn sent<E>(result: Result<Result<(), E>, Elapsed>) -> bool {
+    match result {
         Ok(Ok(())) => true,
         Ok(Err(_)) => {
             debug!("WebSocket sink error, closing");
@@ -729,21 +905,91 @@ where
     }
 }
 
-/// Writes a point cloud and, if `timing` is set and it has a receipt, its
-/// timing message. Returns false if a write failed.
-async fn send_scan<S>(sink: &mut S, scan: Scan, timing: bool) -> bool
+/// Does the same as [`send_frame`] for a frame that takes long to compress,
+/// without holding up the other tasks of the runtime's thread meanwhile.
+async fn send_large_frame<S>(sink: &mut S, frame: Frame) -> bool
 where
     S: Sink<Frame> + Unpin,
 {
-    if !send_frame(sink, Frame::binary(scan.data)).await {
-        return false;
+    if Handle::current().runtime_flavor() != RuntimeFlavor::MultiThread {
+        return send_frame(sink, frame).await;
     }
-    match scan.receipt.filter(|_| timing) {
-        Some(Receipt { stamp, received_ns }) => {
-            let message = timing_message(stamp, received_ns, realtime_ns());
-            send_frame(sink, Frame::text(message)).await
+    let send = async {
+        sink.feed(frame).await?;
+        // The first flush compresses the frame.
+        let flushed = futures::future::poll_fn(|context| {
+            Poll::Ready(tokio::task::block_in_place(|| {
+                sink.poll_flush_unpin(context)
+            }))
+        });
+        match flushed.await {
+            Poll::Ready(result) => result,
+            Poll::Pending => sink.flush().await,
         }
-        None => true,
+    };
+    sent(tokio::time::timeout(SEND_TIMEOUT, send).await)
+}
+
+/// Writes point clouds the way a connection asked for them.
+struct ScanWriter {
+    /// True if a timing message follows each cloud.
+    timing: bool,
+    /// The clouds to be confirmed, on a connection with packed clouds.
+    unconfirmed: Option<Unconfirmed>,
+    /// True once a cloud that can't be packed has been logged.
+    logged_unpacked: bool,
+}
+
+impl ScanWriter {
+    fn new(viewer: &Viewer) -> Self {
+        Self {
+            timing: viewer.timing.is_some(),
+            unconfirmed: viewer.packed.then(Unconfirmed::default),
+            logged_unpacked: false,
+        }
+    }
+
+    /// Returns whether the client has confirmed enough clouds to get another.
+    fn is_ready(&self) -> bool {
+        self.unconfirmed.as_ref().is_none_or(Unconfirmed::has_room)
+    }
+
+    /// Records a client's confirmation of the cloud with `stamp`.
+    fn confirm(&mut self, stamp: Time) {
+        if let Some(unconfirmed) = &mut self.unconfirmed {
+            unconfirmed.confirm(stamp);
+        }
+    }
+
+    /// Writes a point cloud and, on a connection with timing, the timing
+    /// message of a cloud with a receipt. Returns false if a write failed.
+    /// `name` stands for the connection in log messages.
+    async fn send<S>(&mut self, sink: &mut S, scan: Scan, name: &str) -> bool
+    where
+        S: Sink<Frame> + Unpin,
+    {
+        let written = if let Some(unconfirmed) = &mut self.unconfirmed {
+            let packed = scan.packed().await;
+            if let Some(stamp) = packed.as_deref().and_then(packed_cloud::stamp) {
+                unconfirmed.record(stamp);
+            } else if !self.logged_unpacked {
+                self.logged_unpacked = true;
+                warn!("WebSocket {name} gets point clouds that can't be packed, sending them as published");
+            }
+            send_large_frame(sink, Frame::binary(packed.unwrap_or(scan.data))).await
+        } else {
+            send_frame(sink, Frame::binary(scan.data)).await
+        };
+        if !written {
+            return false;
+        }
+        match scan.receipt.filter(|_| self.timing) {
+            Some(Receipt { stamp, received_ns }) => {
+                let message = timing_message(stamp, received_ns, realtime_ns());
+                send_frame(sink, Frame::text(message)).await
+            }
+            None => true,
+        }
     }
 }
 
@@ -821,15 +1067,18 @@ fn skip_message(name: &str, skips: &Skips) -> String {
 /// write fails or the topic's subscriber ends.
 ///
 /// If the viewer reports timing, point clouds are followed by timing messages
-/// and pings in `stream` are answered. Returns how many point clouds were replaced
-/// before they were sent or were still waiting at the end. `name` stands for
+/// and pings in `stream` are answered. If it gets packed point clouds, no cloud
+/// is sent while [`MAX_UNCONFIRMED`] of them wait for a confirmation in
+/// `stream`. Returns how many point clouds were replaced before they were sent
+/// or were still waiting at the end. `name` stands for
 /// the connection in log messages.
 async fn serve_viewer<S, C>(mut viewer: Viewer, name: &str, sink: &mut S, stream: &mut C) -> u64
 where
     S: Sink<Frame> + Unpin,
     C: Stream<Item = Frame> + Unpin,
 {
-    let timing = viewer.timing.is_some();
+    let mut writer = ScanWriter::new(&viewer);
+    let reads_text = writer.timing || viewer.packed;
     let mut pong_limit = PongLimit::default();
     let mut skip_log = SkipLog::new(Instant::now());
     let mut ping_interval =
@@ -843,14 +1092,15 @@ where
                         if !send_frame(sink, Frame::binary(data)).await { break; }
                     }
                     Ok(Message::Scan(scan)) => {
-                        if !send_scan(sink, scan, timing).await { break; }
+                        if !writer.send(sink, scan, name).await { break; }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warn!("WebSocket {name} lagged by {n} messages, resuming with the oldest still queued");
                     }
                     Err(broadcast::error::RecvError::Closed) => {
-                        while let Some(scan) = viewer.scans.take() {
-                            if !send_scan(sink, scan, timing).await { break 'serving; }
+                        while writer.is_ready() {
+                            let Some(scan) = viewer.scans.take() else { break };
+                            if !writer.send(sink, scan, name).await { break 'serving; }
                         }
                         warn!("Zenoh subscriber ended, closing WebSocket");
                         let close = Frame::close(CloseCode::Away, b"subscriber ended");
@@ -859,11 +1109,11 @@ where
                     }
                 }
             }
-            scan = viewer.scans.next() => {
+            scan = viewer.scans.next(), if writer.is_ready() => {
                 if let Some(skips) = skip_log.due(viewer.scans.skipped, Instant::now()) {
                     warn!("{}", skip_message(name, &skips));
                 }
-                if !send_scan(sink, scan, timing).await { break; }
+                if !writer.send(sink, scan, name).await { break; }
             }
             frame = stream.next() => {
                 match frame {
@@ -875,14 +1125,18 @@ where
                         debug!("WebSocket stream ended (None)");
                         break;
                     }
-                    Some(frame) if timing && frame.opcode() == OpCode::Text => {
-                        if let Some(ping) = ping_number(frame.payload()) {
-                            let now = Instant::now();
-                            if pong_limit.allows(now) {
-                                pong_limit.record(now);
-                                let pong = pong_message(ping, realtime_ns());
-                                if !send_frame(sink, Frame::text(pong)).await { break; }
+                    Some(frame) if reads_text && frame.opcode() == OpCode::Text => {
+                        match client_message(frame.payload()) {
+                            Some(ClientMessage::Ack(stamp)) => writer.confirm(stamp),
+                            Some(ClientMessage::Ping(ping)) if writer.timing => {
+                                let now = Instant::now();
+                                if pong_limit.allows(now) {
+                                    pong_limit.record(now);
+                                    let pong = pong_message(&ping, realtime_ns());
+                                    if !send_frame(sink, Frame::text(pong)).await { break; }
+                                }
                             }
+                            _ => {}
                         }
                     }
                     Some(_) => {}
@@ -919,8 +1173,14 @@ where
 /// its stamp and the times it was received and written, and a `ping` text
 /// message is answered with a `pong` that carries the device's time. Text
 /// over 256 bytes is ignored, and so are pings beyond four a second.
+///
+/// With `?format=packed`, each point cloud is sent in its packed form, see
+/// [`packed_cloud`], and the client confirms it with an `ack` text message that
+/// holds its stamp. While two clouds are unconfirmed, no other is sent, and the
+/// newest waits. A cloud that can't be packed is sent as published and needs no
+/// confirmation. The parameter is ignored for a topic with a wildcard.
 pub async fn websocket_handler<T: WebSocketContext>(
-    ws: IncomingUpgrade,
+    Upgrade(ws): Upgrade,
     State(ctx): State<Arc<T>>,
     axum::extract::Path(topic): axum::extract::Path<String>,
     axum::extract::Query(params): axum::extract::Query<WsParams>,
@@ -929,15 +1189,28 @@ pub async fn websocket_handler<T: WebSocketContext>(
     // `camera/h264` is the application key; the session namespace adds
     // `{hostname}/` on the wire.
     let topic = zenoh_key_from_ws_path(&topic);
-    let use_compression = params.compress && !is_incompressible_topic(&topic);
-    let options = if use_compression {
-        Options::default().with_compression_level(yawc::CompressionLevel::fast())
+    let packed = params.packed && !topic.contains('*');
+    let compressible = if packed {
+        !is_image_topic(&topic)
     } else {
+        !is_incompressible_topic(&topic)
+    };
+    let use_compression = params.compress && compressible;
+    let options = if !use_compression {
         Options::default().without_compression()
+    } else if packed {
+        ctx.packed_compression().options()
+    } else {
+        Options::default().with_compression_level(yawc::CompressionLevel::fast())
     };
 
     info!(
-        "WebSocket {topic} — compression {}",
+        "WebSocket {topic}{} — compression {}",
+        if packed {
+            " as packed point clouds"
+        } else {
+            ""
+        },
         if use_compression { "on" } else { "off" }
     );
 
@@ -953,13 +1226,14 @@ pub async fn websocket_handler<T: WebSocketContext>(
         }
     };
 
-    let (viewer, membership) = ctx.topic_relays().join(
+    let (mut viewer, membership) = ctx.topic_relays().join(
         &topic,
         ctx.zenoh_session(),
         ctx.shutdown_token(),
         ctx.bridge_observer(&topic),
         params.timing,
     );
+    viewer.packed = packed;
 
     tokio::spawn(async move {
         let name = format!("{} on {topic}", membership.number);
@@ -983,7 +1257,7 @@ pub async fn websocket_handler<T: WebSocketContext>(
 /// Forwards messages from the global error stream to connected clients.
 /// No zenoh subscription is created.
 pub async fn websocket_handler_errors<T: WebSocketContext>(
-    ws: IncomingUpgrade,
+    Upgrade(ws): Upgrade,
     State(ctx): State<Arc<T>>,
 ) -> impl IntoResponse {
     let options = Options::default().with_compression_level(yawc::CompressionLevel::fast());
@@ -1711,5 +1985,168 @@ mod tests {
             Broadcast::Text(s) => assert_eq!(s, "test"),
             _ => panic!("Expected Text"),
         }
+    }
+
+    #[test]
+    fn only_a_well_formed_ack_confirms_a_scan() {
+        let ack = |text: &str| match client_message(text.as_bytes()) {
+            Some(ClientMessage::Ack(stamp)) => Some((stamp.sec, stamp.nanosec)),
+            _ => None,
+        };
+        assert_eq!(ack(r#"{"ack":{"sec":-3,"nanosec":7}}"#), Some((-3, 7)));
+        assert_eq!(
+            ack(r#" { "ack" : { "nanosec" : 7, "sec" : 3 } } "#),
+            Some((3, 7))
+        );
+        for text in [
+            r#"{"ack":{"sec":3}}"#,
+            r#"{"ack":{"sec":3,"nanosec":-7}}"#,
+            r#"{"ack":{"sec":3.5,"nanosec":7}}"#,
+            r#"{"ack":{"sec":"3","nanosec":7}}"#,
+            r#"{"ack":3}"#,
+            r#"{"ack":{"sec":3,"nanosec":7},"ping":1}"#,
+            r#"[{"ack":{"sec":3,"nanosec":7}}]"#,
+            r#"{"ack":{"sec":3,"nanosec":7}"#,
+            "",
+        ] {
+            assert_eq!(ack(text), None, "{text}");
+        }
+        let padded = |length| format!("{:length$}", r#"{"ack":{"sec":3,"nanosec":7}}"#);
+        assert_eq!(ack(&padded(MAX_CLIENT_TEXT)), Some((3, 7)));
+        assert_eq!(ack(&padded(MAX_CLIENT_TEXT + 1)), None);
+    }
+
+    #[test]
+    fn an_ack_confirms_its_scan_and_the_ones_before() {
+        let at = |sec| Time { sec, nanosec: 5 };
+        let mut unconfirmed = Unconfirmed::default();
+        unconfirmed.record(at(1));
+        assert!(unconfirmed.has_room());
+        unconfirmed.record(at(2));
+        assert!(!unconfirmed.has_room());
+        unconfirmed.confirm(at(3));
+        assert!(!unconfirmed.has_room());
+        unconfirmed.confirm(at(1));
+        assert_eq!(unconfirmed.0, [at(2)]);
+        unconfirmed.confirm(at(1));
+        assert_eq!(unconfirmed.0, [at(2)]);
+        unconfirmed.record(at(3));
+        unconfirmed.confirm(at(3));
+        assert!(unconfirmed.0.is_empty());
+    }
+
+    #[test]
+    fn scans_with_equal_stamps_are_confirmed_one_at_a_time() {
+        let stamp = Time { sec: 1, nanosec: 5 };
+        let mut unconfirmed = Unconfirmed::default();
+        unconfirmed.record(stamp);
+        unconfirmed.record(stamp);
+        unconfirmed.confirm(stamp);
+        assert_eq!(unconfirmed.0.len(), 1);
+    }
+
+    #[test]
+    fn only_the_clients_window_is_removed_from_its_offer() {
+        for (offer, kept) in [
+            (
+                "permessage-deflate; client_max_window_bits",
+                "permessage-deflate",
+            ),
+            (
+                "permessage-deflate; client_max_window_bits = 12 ; server_max_window_bits=10",
+                "permessage-deflate; server_max_window_bits=10",
+            ),
+            (
+                "permessage-deflate; server_no_context_takeover",
+                "permessage-deflate; server_no_context_takeover",
+            ),
+            (
+                "permessage-deflate; client_max_window_bits, permessage-deflate",
+                "permessage-deflate; client_max_window_bits, permessage-deflate",
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::SEC_WEBSOCKET_EXTENSIONS, offer.parse().unwrap());
+            remove_client_window(&mut headers);
+            assert_eq!(headers[header::SEC_WEBSOCKET_EXTENSIONS], kept);
+        }
+        let mut headers = HeaderMap::new();
+        remove_client_window(&mut headers);
+        assert!(headers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_scan_is_packed_once_for_every_viewer() {
+        let data = &include_bytes!("../tests/fixtures/packed/fusion-lidar.cdr")[..];
+        let expected = &include_bytes!("../tests/fixtures/packed/fusion-lidar.packed")[..];
+        let relay = Relay::new(|| 0);
+        let mut viewers = [relay.viewer(false), relay.viewer(false)];
+        relay.send_scan(KEY, Bytes::from_static(data), None);
+        let [first, second] = viewers.each_mut().map(|v| v.scans.take().unwrap());
+        assert!(!first.packed.initialized());
+        let (first, second) = tokio::join!(first.packed(), second.packed());
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_eq!(first, expected);
+        assert_eq!(first.as_ptr(), second.as_ptr());
+    }
+
+    /// A connection whose first flush takes long, as compression does.
+    struct SlowSink {
+        slow: bool,
+        frames: usize,
+    }
+
+    impl Sink<Frame> for SlowSink {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: std::pin::Pin<&mut Self>, _: Frame) -> Result<(), Self::Error> {
+            self.frames += 1;
+            Ok(())
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            if std::mem::take(&mut self.slow) {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn compressing_a_large_frame_does_not_hold_up_other_connections() {
+        let sending = tokio::spawn(async {
+            let mut sink = SlowSink {
+                slow: true,
+                frames: 0,
+            };
+            assert!(send_large_frame(&mut sink, Frame::binary("scan")).await);
+            assert_eq!(sink.frames, 1);
+            Instant::now()
+        });
+        let other = tokio::spawn(async {
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Instant::now()
+        });
+        let (sent_at, other_done_at) = (sending.await.unwrap(), other.await.unwrap());
+        assert!(other_done_at < sent_at);
     }
 }

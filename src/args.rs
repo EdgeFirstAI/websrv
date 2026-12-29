@@ -112,6 +112,26 @@ pub struct Args {
     /// Directory containing service configuration files
     #[arg(long, env = "CONFIG_DIR", default_value = "/etc/default")]
     pub config_dir: PathBuf,
+
+    /// Deflate level of connections with packed point clouds, from 1 (fastest)
+    /// to 9 (smallest)
+    #[arg(
+        long,
+        env = "PACKED_COMPRESSION_LEVEL",
+        default_value = "1",
+        value_parser = clap::value_parser!(u8).range(1..=9)
+    )]
+    pub packed_compression_level: u8,
+
+    /// Deflate window of connections with packed point clouds, as a power of
+    /// two bytes, from 9 (512 B) to 15 (32 kB)
+    #[arg(
+        long,
+        env = "PACKED_COMPRESSION_WINDOW",
+        default_value = "15",
+        value_parser = clap::value_parser!(u8).range(9..=15)
+    )]
+    pub packed_compression_window: u8,
 }
 
 #[derive(Serialize)]

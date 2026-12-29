@@ -151,16 +151,17 @@ def page_for(arguments):
 
 def check_page(page, report, started_ms, scan_format="plain"):
     """Raises PageError unless `report` is of the known version, covers the
-    topic of `page`, has the scans it needs, and started at `started_ms`. A
-    report that names the format of its scans must name `scan_format`."""
+    topic of `page`, has the scans it needs, and started at `started_ms`. Its
+    scans must be in `scan_format`, which is plain if the report names none."""
     if report.get("version") != PAGE_REPORT_VERSION:
         raise PageError(f"the page's report has the unknown version {report.get('version')}")
     if page["topic"] and report["topic"] != page["topic"]:
         raise PageError(f"the page showed {report['topic']}, not {page['topic']}")
     if report["startedMs"] != started_ms:
         raise PageError("the page started again during the run")
-    if report.get("format", scan_format) != scan_format:
-        raise PageError(f"the page received {report['format']} scans, not {scan_format} ones")
+    received = report.get("format", "plain")
+    if received != scan_format:
+        raise PageError(f"the page says it received {received} scans, not {scan_format} ones")
     if page["scans"] and not report["scans"]:
         raise PageError("the page received no scans")
 

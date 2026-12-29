@@ -195,18 +195,21 @@ def with_viewers(results, count, groups, any_format=False):
     """Returns the results in `groups` that differ from `results` only in
     having `count` viewers, or an empty list. For no viewer, only the source,
     the model and the length must be the same. With `any_format`, the form of
-    the point clouds may differ."""
+    the point clouds may differ if there is no result with the same."""
     config = results[0]["config"]
     names = ("source", "model", "duration_s")
     if count:
         names += ("page", "network", "browser")
-    for candidate in groups.values():
-        other = candidate[0]["config"]
-        same = all(other[name] == config[name] for name in names)
-        same_format = scan_format(candidate[0]) == scan_format(results[0])
-        if same and other["viewers"] == count and (same_format or any_format or not count):
+    found = [
+        candidate
+        for candidate in groups.values()
+        if candidate[0]["config"]["viewers"] == count
+        and all(candidate[0]["config"][name] == config[name] for name in names)
+    ]
+    for candidate in found:
+        if scan_format(candidate[0]) == scan_format(results[0]):
             return candidate
-    return []
+    return found[0] if found and (any_format or not count) else []
 
 
 def sent_for_a_viewer(results, others):

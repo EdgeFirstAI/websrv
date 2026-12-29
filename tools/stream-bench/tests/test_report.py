@@ -273,6 +273,12 @@ class PackedTest(unittest.TestCase):
         rows = {r[0]: r for r in report.websrv_rows(list(now.values())[2], now, before)}
         name = "websrv CPU for the first viewer, against the baseline"
         self.assertEqual(rows[name][3], "met")
+        plain, packed = make_result(1, cpu=40), make_packed(1, cpu=10)
+        for viewed in ([plain, packed], [packed, plain]):
+            before = report.group([make_result(0, cpu=2)])
+            before.update({report.config_key(result): [result] for result in viewed})
+            rows = {r[0]: r for r in report.websrv_rows(list(now.values())[2], now, before)}
+            self.assertEqual(rows[name][3], "missed")
 
     def test_plain_and_packed_are_shown_side_by_side(self):
         idle = make_result(0, cpu=2)
@@ -359,6 +365,11 @@ class PagesTest(unittest.TestCase):
         self.check(format="plain")
         with self.assertRaisesRegex(stream_bench.PageError, "packed scans"):
             self.check(format="packed")
+        page_report = {"version": 1, "topic": "fusion/lidar", "startedMs": 5.0, "scans": [{}]}
+        with self.assertRaisesRegex(stream_bench.PageError, "plain scans, not packed"):
+            stream_bench.check_page(self.PAGE, page_report, 5.0, "packed")
+        page_report["format"] = "packed"
+        stream_bench.check_page(self.PAGE, page_report, 5.0, "packed")
 
     def test_a_report_that_started_again_is_refused(self):
         with self.assertRaisesRegex(stream_bench.PageError, "started again"):

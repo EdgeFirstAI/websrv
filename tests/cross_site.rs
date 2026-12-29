@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::extract::State;
+use axum::http::uri::Scheme;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::Router;
@@ -39,6 +40,7 @@ async fn start_server() -> (String, Arc<AtomicUsize>) {
             .route("/api/other", post(count))
             .fallback(count)
             .with_state(calls.clone()),
+        Scheme::HTTP,
     );
     let listener = TcpListener::bind("127.0.0.1:0")
         .await

@@ -16,10 +16,13 @@ use axum::routing::post;
 use axum::{Json, Router};
 use edgefirst_schemas::cdr::CDR_LE_HEADER;
 use log::{error, info};
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use std::fmt;
 use std::sync::Arc;
 use zenoh::bytes::Encoding;
 use zenoh::qos::CongestionControl;
+use zenoh::Wait;
 
 /// Path of the route that sets the controller's mode.
 pub const MODE_PATH: &str = "/api/navigation/mode";
@@ -39,6 +42,8 @@ pub const STOP_KEY: &str = "controller/stop";
 /// Schema named in the Zenoh encoding of the stop.
 pub const STOP_SCHEMA: &str = "std_msgs/msg/Bool";
 
+const MODE_NAMES: [&str; 2] = ["preview", "drive"];
+
 /// Value of `edgefirst_msgs/ControllerStatus` `MODE_DRIVE`.
 pub const MODE_DRIVE: u8 = 2;
 
@@ -46,8 +51,7 @@ pub const MODE_DRIVE: u8 = 2;
 pub const MODE_PREVIEW: u8 = 3;
 
 /// Mode the controller is switched to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriveMode {
     /// Paths are planned and the robot is not driven.
     Preview,
@@ -71,13 +75,57 @@ impl DriveMode {
             Self::Drive => "drive",
         }
     }
+
+    /// Mode with `name` in a request body, if there is one.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Preview, Self::Drive]
+            .into_iter()
+            .find(|mode| mode.name() == name)
+    }
 }
 
-/// Body of `POST /api/navigation/mode`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+/// Body of `POST /api/navigation/mode`: a JSON object whose only member is
+/// `mode`, the string `"preview"` or `"drive"`. Any other JSON value, another
+/// or a repeated member, and a `mode` that is not one of those strings fail
+/// to deserialize.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModeRequest {
-    /// `"preview"` or `"drive"`.
     pub mode: DriveMode,
+}
+
+impl<'de> Deserialize<'de> for ModeRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ModeRequestVisitor;
+
+        impl<'de> Visitor<'de> for ModeRequestVisitor {
+            type Value = ModeRequest;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str(r#"an object with a `mode` of "preview" or "drive""#)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut mode = None;
+                while let Some(member) = map.next_key::<String>()? {
+                    if member != "mode" {
+                        return Err(de::Error::unknown_field(&member, &["mode"]));
+                    }
+                    if mode.is_some() {
+                        return Err(de::Error::duplicate_field("mode"));
+                    }
+                    let name = map.next_value::<String>()?;
+                    mode = Some(
+                        DriveMode::from_name(&name)
+                            .ok_or_else(|| de::Error::unknown_variant(&name, &MODE_NAMES))?,
+                    );
+                }
+                mode.map(|mode| ModeRequest { mode })
+                    .ok_or_else(|| de::Error::missing_field("mode"))
+            }
+        }
+
+        deserializer.deserialize_map(ModeRequestVisitor)
+    }
 }
 
 fn encode_byte(value: u8) -> Vec<u8> {
@@ -120,13 +168,23 @@ impl ControllerPublisher {
         self.publish(STOP_KEY, STOP_SCHEMA, encode_stop(held)).await
     }
 
-    async fn publish(&self, key: &str, schema: &str, cdr: Vec<u8>) -> anyhow::Result<()> {
-        self.session
-            .put(key, cdr)
-            .encoding(Encoding::APPLICATION_CDR.with_schema(schema))
-            .congestion_control(CongestionControl::Block)
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to publish on {key}: {e}"))
+    async fn publish(
+        &self,
+        key: &'static str,
+        schema: &'static str,
+        cdr: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        let session = self.session.clone();
+        tokio::task::spawn_blocking(move || {
+            session
+                .put(key, cdr)
+                .encoding(Encoding::APPLICATION_CDR.with_schema(schema))
+                .congestion_control(CongestionControl::Block)
+                .wait()
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("publishing on {key} did not finish: {e}"))?
+        .map_err(|e| anyhow::anyhow!("failed to publish on {key}: {e}"))
     }
 }
 
@@ -233,6 +291,11 @@ mod tests {
             r#"{"mode":"watch"}"#,
             r#"{"mode":"Drive"}"#,
             r#"{"mode":2}"#,
+            r#"{"mode":{"drive":null}}"#,
+            r#"{"mode":"drive","mode":"drive"}"#,
+            r#"{"mode":"drive","force":true}"#,
+            r#"["drive"]"#,
+            r#""drive""#,
             "{}",
         ] {
             assert!(serde_json::from_str::<ModeRequest>(bad).is_err(), "{bad}");

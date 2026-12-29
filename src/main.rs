@@ -12,6 +12,7 @@
 mod ssl;
 
 use axum::extract::State;
+use axum::http::uri::Scheme;
 use axum::http::{HeaderMap, Uri};
 use axum::response::{IntoResponse, Redirect};
 use axum::routing::{get, post};
@@ -383,7 +384,10 @@ fn build_router(ctx: Arc<ServerContext>, is_system: bool) -> Router {
             }
         })
     };
-    cross_site::guard(router.fallback_service(ServeDir::new(docroot).fallback(html_fallback)))
+    cross_site::guard(
+        router.fallback_service(ServeDir::new(docroot).fallback(html_fallback)),
+        Scheme::HTTPS,
+    )
 }
 
 // ============================================================================

@@ -303,7 +303,7 @@ Request body of `POST /api/navigation/mode`, `application/json`:
 { "mode": "preview" }
 ```
 
-`mode` is `"preview"` (paths are planned, the robot is not driven) or `"drive"` (the robot is driven to its goal). The route answers `204` with no body, `400` with `{"error": "..."}` when the body is not JSON of that shape or names another mode, in which case nothing is published, or `500` with `{"error": "..."}` when the message could not be published.
+`mode` is `"preview"` (paths are planned, the robot is not driven) or `"drive"` (the robot is driven to its goal). The route answers `204` with no body, `400` with `{"error": "..."}` when the body is not a JSON object whose only member is a `mode` that is one of those two strings, in which case nothing is published, or `500` with `{"error": "..."}` when the message could not be published.
 
 `POST` and `DELETE /api/navigation/stop` take no body; a body sent with `POST` is not read, so a stop is never refused for its form. Each answers `204` with no body, or `500` with `{"error": "..."}` when the message could not be published. The stop stays held until it is released: a client that loses its connection after `POST` leaves the robot stopped.
 
@@ -1175,7 +1175,7 @@ websrv sends no CORS headers, so a browser already keeps a page of another site 
 Every request whose method is not `GET`, `HEAD` or `OPTIONS`, and every request with an `Upgrade` header that lists `websocket`, therefore passes `cross_site::refuse_cross_site` before its handler, on every route and on the static file fallback, in system and user mode. It answers `403` with `{"error": "..."}`, and the handler does not run, when:
 
 - the request has a `Sec-Fetch-Site` header with any value other than `same-origin` or `none`; or
-- it has no `Sec-Fetch-Site` header and has an `Origin` header whose host and port differ from its `Host` header, or no `Host` header.
+- it has no `Sec-Fetch-Site` header and has an `Origin` header whose scheme is not `https`, or whose host and port differ from its `Host` header (port 443 counts as no port), or no `Host` header.
 
 A request with neither header, as `curl`, a script or another service sends, is served, and so is every `GET` that is not a WebSocket upgrade. This is not authentication: it stops a browser being used against a unit by a page the user did not mean to give that power, and nothing else.
 

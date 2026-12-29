@@ -18,8 +18,9 @@ pub const SEC_FETCH_SITE: &str = "sec-fetch-site";
 ///
 /// With a `Sec-Fetch-Site` header, any value other than `same-origin` and
 /// `none` is. Without one, an `Origin` header is when its host and port
-/// differ from the `Host` header or there is no `Host` header. A request with
-/// neither header is not.
+/// differ from the `Host` header or there is no `Host` header; the default
+/// port of the origin's scheme, 443 for `https` and 80 otherwise, is the same
+/// as no port in both. A request with neither header is not.
 pub fn is_cross_site(headers: &HeaderMap) -> bool {
     if let Some(site) = headers.get(SEC_FETCH_SITE) {
         return !matches!(site.as_bytes(), b"same-origin" | b"none");
@@ -27,14 +28,25 @@ pub fn is_cross_site(headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(ORIGIN) else {
         return false;
     };
-    let authority = origin
+    let origin = origin
         .to_str()
         .ok()
-        .and_then(|origin| origin.split_once("://"))
-        .map(|(_, authority)| authority);
+        .and_then(|origin| origin.split_once("://"));
     let host = headers.get(HOST).and_then(|host| host.to_str().ok());
-    match (authority, host) {
-        (Some(authority), Some(host)) => !authority.eq_ignore_ascii_case(host),
+    match (origin, host) {
+        (Some((scheme, authority)), Some(host)) => {
+            let default_port = if scheme.eq_ignore_ascii_case("https") {
+                ":443"
+            } else {
+                ":80"
+            };
+            let bare = |authority: &str| -> usize {
+                authority
+                    .strip_suffix(default_port)
+                    .map_or(authority.len(), str::len)
+            };
+            !authority[..bare(authority)].eq_ignore_ascii_case(&host[..bare(host)])
+        }
         _ => true,
     }
 }
@@ -93,6 +105,12 @@ mod tests {
             ("https://unit.local", "unit.local"),
             ("https://Unit.Local", "unit.local"),
             ("http://10.10.41.101:8080", "10.10.41.101:8080"),
+            ("https://unit.local", "unit.local:443"),
+            ("https://unit.local:443", "unit.local"),
+            ("http://unit.local", "unit.local:80"),
+            ("HTTPS://unit.local", "unit.local:443"),
+            ("https://[fe80::1]", "[fe80::1]:443"),
+            ("http://unit.local:443", "unit.local:443"),
         ] {
             let request = headers(&[("origin", origin), ("host", host)]);
             assert!(!is_cross_site(&request), "{origin} {host}");
@@ -100,6 +118,9 @@ mod tests {
         for (origin, host) in [
             ("https://other.test", "unit.local"),
             ("https://unit.local:8443", "unit.local"),
+            ("https://unit.local", "unit.local:80"),
+            ("http://unit.local", "unit.local:443"),
+            ("http://unit.local:443", "unit.local"),
             ("https://unit.local.other.test", "unit.local"),
             ("null", "unit.local"),
             ("unit.local", "unit.local"),

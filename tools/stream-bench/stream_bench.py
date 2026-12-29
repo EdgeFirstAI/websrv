@@ -22,7 +22,7 @@ import topics
 from browser import PageError, Viewer, find_chrome
 from report import render
 
-RESULT_VERSION = 2
+RESULT_VERSION = 3
 PAGE_REPORT_VERSION = 1
 OFFSET_INTERVAL_S = 20
 PAGES = {

@@ -340,3 +340,7 @@ class CommandTest(unittest.TestCase):
             (path / "other.json").write_text("{}")
             with self.assertRaises(ValueError):
                 stream_bench.load_results([path])
+            older = {**result, "version": stream_bench.RESULT_VERSION - 1}
+            (path / "other.json").write_text(json.dumps(older))
+            with self.assertRaises(ValueError):
+                stream_bench.load_results([path])

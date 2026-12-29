@@ -171,6 +171,21 @@ class ScansTest(unittest.TestCase):
         self.assertEqual(summary["scans_behind"]["max"], 1)
         self.assertEqual(summary["scans_behind_range"], [0, 4])
 
+    def test_unconfirmed_scans_count_the_one_being_written(self):
+        for decoded, expected in ((36, 1), (124, 1), (126, 2), (226, 3), (None, 10)):
+            scans = [make_scan(START_MS + i * 100, 0, decoded=decoded) for i in range(10)]
+            found = analysis.summarize_scans(
+                make_report(scans, 0), [reading(START_MS, 0, 0)], START_MS + 1000
+            )
+            self.assertEqual(found["unconfirmed_range"], [expected, expected])
+
+    def test_unconfirmed_scans_have_the_range_of_the_clock_offset(self):
+        scans = [make_scan(START_MS + i * 100, 0, decoded=120) for i in range(10)]
+        found = analysis.summarize_scans(
+            make_report(scans, 0), [reading(START_MS, 0, 10)], START_MS + 1000
+        )
+        self.assertEqual(found["unconfirmed_range"], [1, 2])
+
     def test_a_full_record_counts_from_its_first_scan(self):
         capped = analysis.MAX_SCANS
         self.addCleanup(setattr, analysis, "MAX_SCANS", capped)

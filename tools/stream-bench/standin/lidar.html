@@ -9,6 +9,7 @@
 <script>
 const nowMs = () => performance.timeOrigin + performance.now()
 const select = document.getElementById('color-mode')
+const packed = new URLSearchParams(location.search).get('format') === 'packed'
 const canvas = document.getElementById('view').getContext('2d')
 let socket, pending, topic, startedMs, scans, frames, longTasks, memory, previousFrame
 let samples = []
@@ -43,12 +44,9 @@ function onText(message, atMs) {
     }
 }
 
-function onScan(buffer, arrivedMs) {
-    const view = new DataView(buffer)
-    const scan = {
-        sec: view.getInt32(4, true), nanosec: view.getUint32(8, true), bytes: buffer.byteLength,
-        receivedNs: null, writtenNs: null, arrivedMs, decodedMs: null, drawnMs: null,
-    }
+const isPacked = (view) => view.getUint32(0, false) === 0x5043504b
+
+function readPlain(buffer, view) {
     const step = 16
     const count = Math.floor((buffer.byteLength - 200) / step)
     const start = buffer.byteLength - 4 - count * step
@@ -57,7 +55,35 @@ function onScan(buffer, arrivedMs) {
         points[2 * i] = view.getFloat32(start + i * step, true)
         points[2 * i + 1] = view.getFloat32(start + i * step + 4, true)
     }
+    return points
+}
+
+function readPacked(buffer, view) {
+    const body = new Uint8Array(buffer, view.getUint16(6, true))
+    const count = view.getUint32(16, true)
+    const metres = view.getUint32(20, true) / 1e6
+    const points = new Float32Array(count * 2)
+    for (let axis = 0; axis < 2; axis++) {
+        let steps = 0
+        for (let i = 0; i < count; i++) {
+            const code = body[2 * axis * count + i] | body[(2 * axis + 1) * count + i] << 8
+            steps = (steps + (code >>> 1 ^ -(code & 1))) << 16 >> 16
+            points[2 * i + axis] = steps * metres
+        }
+    }
+    return points
+}
+
+function onScan(buffer, arrivedMs) {
+    const view = new DataView(buffer)
+    const at = isPacked(view) ? 8 : 4
+    const scan = {
+        sec: view.getInt32(at, true), nanosec: view.getUint32(at + 4, true), bytes: buffer.byteLength,
+        receivedNs: null, writtenNs: null, arrivedMs, decodedMs: null, drawnMs: null,
+    }
+    const points = isPacked(view) ? readPacked(buffer, view) : readPlain(buffer, view)
     scan.decodedMs = nowMs()
+    if (isPacked(view)) socket.send(JSON.stringify({ ack: { sec: scan.sec, nanosec: scan.nanosec } }))
     scans.push(scan)
     pending = { scan, points }
 }
@@ -80,7 +106,7 @@ function connect(name) {
     if (socket) socket.close()
     if (name !== topic) reset()
     topic = name
-    socket = new WebSocket(`/api/rt/${name}/?compress=false&timing=true`)
+    socket = new WebSocket(`/api/rt/${name}/?timing=true&${packed ? 'format=packed' : 'compress=false'}`)
     socket.binaryType = 'arraybuffer'
     socket.onmessage = ({ data, target }) => {
         const atMs = nowMs()
@@ -108,7 +134,7 @@ connect('lidar/points')
 window.streamTiming = {
     reset,
     report: () => ({
-        version: 1, page: 'lidar', topic, startedMs, offset: bestOffset(), scans,
+        version: 1, page: 'lidar', format: packed ? 'packed' : 'plain', topic, startedMs, offset: bestOffset(), scans,
         frames: { count: frames.length, intervalsMs: frames }, longTasks, memory,
     }),
 }

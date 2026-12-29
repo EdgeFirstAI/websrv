@@ -16,11 +16,16 @@ LONG_RUN_MIN = 25
 MEMORY_GROWTH = 0.10
 
 
+def scan_format(result):
+    """Returns the form in which the page asked for point clouds."""
+    return result["config"].get("format", "plain")
+
+
 def config_key(result):
     """Returns what makes two results repeats of the same configuration."""
     config = result["config"]
     names = ("source", "page", "viewers", "network", "browser", "model", "duration_s")
-    return tuple(config[name] for name in names)
+    return (*(config[name] for name in names), scan_format(result))
 
 
 def group(results):
@@ -101,6 +106,23 @@ def sent_share(result):
     return arrived / (arrived + skipped)
 
 
+def unconfirmed_scans(result, end):
+    """Returns the most scans that were written to a viewer and not decoded.
+    `end` is `least` or `most`, the ends of the range in which the number
+    lies. Returns None if that is not known."""
+    index = ("least", "most").index(end)
+    return worst(result, lambda scans: scans.get("unconfirmed_range", (None, None))[index])
+
+
+def unconfirmed_text(results):
+    """Returns the range of `unconfirmed_scans` over all `results`."""
+    least, most = (
+        highest_of(results, lambda r, end=end: unconfirmed_scans(r, end))
+        for end in ("least", "most")
+    )
+    return "-" if most is None else f"{least} to {most}"
+
+
 def websrv_cpu(result):
     """Returns websrv's CPU use in percent of one core, or None if it was not
     running."""
@@ -156,29 +178,47 @@ def latency_rows(results):
     return rows
 
 
+def with_viewers(results, count, groups, any_format=False):
+    """Returns the results in `groups` that differ from `results` only in
+    having `count` viewers, or an empty list. For no viewer, only the source
+    and the model must be the same. With `any_format`, the form of the point
+    clouds may differ."""
+    config = results[0]["config"]
+    names = ("source", "model", "page", "network", "browser") if count else ("source", "model")
+    for candidate in groups.values():
+        other = candidate[0]["config"]
+        same = all(other[name] == config[name] for name in names)
+        same_format = scan_format(candidate[0]) == scan_format(results[0])
+        if same and other["viewers"] == count and (same_format or any_format or not count):
+            return candidate
+    return []
+
+
+def sent_for_a_viewer(results, others):
+    """Returns the Mbit/s that the device sent on its busiest interface for
+    each viewer, above what it sent without one. Returns None if there is no
+    run without a viewer or websrv ran on the viewers' computer."""
+    if any(result.get("local") for result in results):
+        return None
+    viewers = results[0]["config"]["viewers"]
+    sent = median_of(results, busiest_interface)
+    idle = median_of(with_viewers(results, 0, others), busiest_interface)
+    return None if None in (sent, idle) or not viewers else (sent - idle) / viewers
+
+
 def websrv_rows(results, others, baseline=None):
     """Returns the rows on websrv's CPU use of a run with two viewers.
 
     `others` and `baseline` hold groups of results, as `group` returns them.
     """
-    config = results[0]["config"]
 
-    def with_viewers(count, groups=others):
-        for candidate in groups.values():
-            other = candidate[0]["config"]
-            same = all(other[name] == config[name] for name in ("source", "model"))
-            if count:
-                same = same and all(
-                    other[name] == config[name] for name in ("page", "network", "browser")
-                )
-            if same and other["viewers"] == count:
-                return median_of(candidate, websrv_cpu)
-        return None
+    def cpu(count, groups=others, any_format=False):
+        return median_of(with_viewers(results, count, groups, any_format), websrv_cpu)
 
-    none, one, two = with_viewers(0), with_viewers(1), median_of(results, websrv_cpu)
+    none, one, two = cpu(0), cpu(1), median_of(results, websrv_cpu)
     first = None if None in (none, one) else one - none
     second = None if None in (one, two) else two - one
-    idle, viewed = with_viewers(0, baseline or {}), with_viewers(1, baseline or {})
+    idle, viewed = cpu(0, baseline or {}), cpu(1, baseline or {}, any_format=True)
     before = None if None in (idle, viewed) else viewed - idle
     if None in (first, before):
         change = NOT_MEASURED
@@ -208,16 +248,7 @@ def websrv_rows(results, others, baseline=None):
 
 def rate_rows(results, others):
     """Returns a row for each rate topic, against the run with no viewer."""
-    config = results[0]["config"]
-    idle = next(
-        (
-            candidate
-            for candidate in others.values()
-            if candidate[0]["config"]["viewers"] == 0
-            and all(candidate[0]["config"][n] == config[n] for n in ("source", "model"))
-        ),
-        [],
-    )
+    idle = with_viewers(results, 0, others)
     rows = []
     for topic in results[0]["topics"]:
 
@@ -246,7 +277,15 @@ def main_thread_row(results):
     return "Page main thread", "no point cloud task over 8 ms", measured, verdict
 
 
-def bandwidth_row(results):
+def bandwidth_row(results, others):
+    if scan_format(results[0]) != "plain":
+        value = sent_for_a_viewer(results, others)
+        return (
+            "Sent by the device for each viewer",
+            "10 Mbit/s",
+            number(value, " Mbit/s"),
+            judge(value, 10),
+        )
     value = median_of(results, lambda r: worst(r, lambda s: s["mbit_s"]))
     return (
         "Point cloud for each viewer, after decompression",
@@ -266,6 +305,17 @@ def memory_row(results):
         "-" if value is None else f"{100 * value:+.1f}%",
         judge(value, MEMORY_GROWTH),
     )
+
+
+def unconfirmed_row(results):
+    """Returns the row on the packed scans that websrv sent ahead."""
+    least = highest_of(results, lambda r: unconfirmed_scans(r, "least"))
+    most = highest_of(results, lambda r: unconfirmed_scans(r, "most"))
+    if most is None:
+        verdict = NOT_MEASURED
+    else:
+        verdict = MET if most <= 2 else MISSED if least > 2 else UNDECIDED
+    return "Scans written and not decoded, at most", "2", unconfirmed_text(results), verdict
 
 
 def poor_network_rows(results):
@@ -307,7 +357,7 @@ def target_rows(results, groups, baseline=None):
     config = results[0]["config"]
     rows = []
     if config["viewers"] == 2 and config["network"] in GOOD_NETWORKS:
-        rows += [scans_row(results), *latency_rows(results), bandwidth_row(results)]
+        rows += [scans_row(results), *latency_rows(results), bandwidth_row(results, groups)]
         rows += websrv_rows(results, groups, baseline)
         rows += rate_rows(results, groups)
         rows.append(main_thread_row(results))
@@ -315,12 +365,16 @@ def target_rows(results, groups, baseline=None):
         rows += poor_network_rows(results)
     if config["viewers"] == 1 and config["duration_s"] >= LONG_RUN_MIN * 60:
         rows.append(memory_row(results))
+    if config["viewers"] and scan_format(results[0]) != "plain":
+        rows.append(unconfirmed_row(results))
     return rows
 
 
 def describe(config):
     viewers = f"{config['viewers']} viewer{'' if config['viewers'] == 1 else 's'}"
     parts = [config["source"], f"page {config['page']}", viewers, config["network"]]
+    if config.get("format", "plain") != "plain":
+        parts.insert(2, f"{config['format']} scans")
     parts += [config["browser"], f"model on {config['model']}", f"{config['duration_s']:g} s"]
     return ", ".join(parts)
 
@@ -420,6 +474,13 @@ def measurement_rows(results):
             ),
         ),
         (
+            "Scans written and not decoded, most, at the ends of the uncertainty",
+            "; ".join(
+                range_text(results, lambda r, end=end: unconfirmed_scans(r, end), 0)
+                for end in ("least", "most")
+            ),
+        ),
+        (
             "Scans websrv skipped for a viewer, at least; at most",
             "; ".join(
                 range_text(results, lambda r, end=end: skipped_scans(r, end), 0)
@@ -461,6 +522,53 @@ def measurement_rows(results):
         text = range_text(results, lambda r, t=topic: r["topics"].get(t, {}).get("hz"), 2)
         rows.append((f"Rate of `{topic}`, Hz", text))
     return [row for row in rows if row[1] not in ("-", "-; -")]
+
+
+def format_rows(plain, packed, groups):
+    """Returns (measure, plain, packed) for two groups of results that differ
+    in the form of the scans."""
+
+    def extra_cpu(results):
+        idle = median_of(with_viewers(results, 0, groups), websrv_cpu)
+        used = median_of(results, websrv_cpu)
+        return None if None in (idle, used) else used - idle
+
+    def of_scans(read, choose=median_of):
+        return lambda results: choose(results, lambda r: worst(r, read))
+
+    measures = [
+        ("Sent by the device for each viewer, Mbit/s", lambda r: sent_for_a_viewer(r, groups)),
+        ("Point cloud after decompression, Mbit/s for a viewer", of_scans(lambda s: s["mbit_s"])),
+        ("websrv CPU, % of one core", lambda r: median_of(r, websrv_cpu)),
+        ("websrv CPU above no viewer, % of one core", extra_cpu),
+        (
+            "Received by websrv to decoded, ms, median",
+            lambda r: median_of(r, lambda one: latency(one, "received_to_decoded", "median")),
+        ),
+        (
+            "Received by websrv to decoded, ms, 95th percentile",
+            lambda r: median_of(r, lambda one: latency(one, "received_to_decoded", "p95")),
+        ),
+        (
+            "Longest decoding, ms",
+            of_scans(lambda s: (s["decode_ms"] or {}).get("max"), highest_of),
+        ),
+    ]
+    rows = [(name, number(read(plain)), number(read(packed))) for name, read in measures]
+    rows.append(
+        ("Scans written and not decoded, most", unconfirmed_text(plain), unconfirmed_text(packed))
+    )
+    return rows
+
+
+def format_pairs(groups):
+    """Returns the pairs of groups that differ only in the form of the scans,
+    plain first."""
+    return [
+        (groups[(*key[:-1], "plain")], results)
+        for key, results in groups.items()
+        if key[-1] == "packed" and (*key[:-1], "plain") in groups
+    ]
 
 
 def process_rows(results):
@@ -553,6 +661,9 @@ def render(results, baseline=()):
         lines += table(("Run", "Measure", "Target", "Measured", "Result"), rows)
     else:
         lines.append("No target applies to these runs.")
+    for plain, packed in format_pairs(groups):
+        lines += ["", f"## Plain and packed: {describe(plain[0]['config'])}", ""]
+        lines += table(("Measure", "Plain", "Packed"), format_rows(plain, packed, groups))
     for repeats in groups.values():
         lines += ["", f"## {describe(repeats[0]['config'])}", ""]
         lines.append(f"Repeats: {len(repeats)}. Started: {repeats[0]['started']}.")

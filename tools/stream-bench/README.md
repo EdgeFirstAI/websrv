@@ -83,6 +83,7 @@ The tool opens the page in a Chrome window with an empty profile, chooses Vision
 | `--source` | `replay` or `live` |
 | `--page` | `lidar`, `navigation`, or `none` for no viewer |
 | `--page-path` | Path of another page. It must provide `window.streamTiming` |
+| `--format` | `plain` or `packed`, the form in which the page asks for point clouds. The tool adds `format=packed` to the page's address, which the page must support |
 | `--viewers` | Number of windows, all on this computer. `0` is the same as `--page none` |
 | `--network` | `wired`, `wifi` or `poor`. The tool does not change the network; the name decides which targets apply |
 | `--browser` | A name for the computer |
@@ -103,6 +104,8 @@ python tools/stream-bench/stream_bench.py run \
   --network wired --browser demo-laptop --model npu \
   --out results/2026-12-29
 ```
+
+To see what packed point clouds change, make the same runs with `--format packed` and put the results in the same directory. The report then has a table with plain and packed side by side for each configuration that was run in both forms. A page whose report names its `format` is checked: the run stops if it is not the one asked for.
 
 A page keeps the times of its newest 20 000 scans, which is 33 minutes at 10 scans a second. After a longer run, the report warns that the record was full and counts from the first scan in it.
 
@@ -146,7 +149,9 @@ python tools/stream-bench/stream_bench.py topics --url https://DEVICE --duration
   fusion/lidar costmap/costmap costmap/obstacles planner/plan camera/h264
 ```
 
-`Mbit/s` counts the messages and `Mbit/s received` what crossed the connection, which is less when `--compress` is given and websrv compresses the topic. Each topic is a connection of its own, so don't measure topics during a run.
+With `--format packed`, the tool asks for packed point clouds, accepts them compressed and confirms each one.
+
+`Mbit/s` counts the messages and `Mbit/s received` what crossed the connection, which is less when websrv compresses the topic, with `--compress` or `--format packed`. Each topic is a connection of its own, so don't measure topics during a run.
 
 ## Write the report
 
@@ -165,6 +170,8 @@ Copy [REPORT-TEMPLATE.md](REPORT-TEMPLATE.md), fill in its first section, and pa
 - **Scans websrv skipped for a viewer** is given for the connection to the page's topic that missed the most, as a range. websrv logs how many point clouds a connection skipped and in how long, at most every 10 s and when the connection closes. The low end adds up the messages that lie within the measurement, and the high end also those that reach over its start or end. The verdict uses the low end. The tool reads the journal 6 s after it has closed the pages, so that the last message is in it. A websrv that keeps point clouds in a queue does not log them as skipped scans, but among the messages lost from full queues.
 - **websrv CPU for the first viewer** is the increase over the run with no viewer.
 - **Point cloud for each viewer, after decompression** counts the bytes the page was given. When websrv compresses the topic, fewer crossed the network. The report also gives what the device sent on its busiest interface, for all connections together.
+- **Sent by the device for each viewer** replaces it as the target for packed scans, which are compressed. It is the traffic of the device's busiest interface above that of the run with no viewer, divided by the number of viewers. It includes everything the page receives and the network's own overhead. `topics --format packed` gives the topic alone.
+- **Scans written and not decoded** is how many scans websrv had written to a viewer, the last one included, that the page had not decoded by then. A page confirms a packed scan when it has decoded it, and websrv sends no more while two are unconfirmed, so the number is at most 2 for packed scans. The two values are for the page's clock as early and as late as its uncertainty allows. The target is `missed` if even the low one is over 2. When a page is slow, websrv writes the next scan as soon as a confirmation arrives, which is often within the clock's uncertainty of the decoding. The high value is then 3 and the target `not decided`.
 - **Page main thread** compares the longest decoding of all repeats with 8 ms. Browsers report no task under 50 ms, and drawing is not included, so a short decoding is `not decided`. Record a performance profile in the browser's developer tools to decide it.
 - **Clock uncertainty** is half of the shortest round trip between the page and websrv. A latency closer than that to its target is `not decided`.
 - **The clock offset is biased on a slow network.** The page finds the offset with small messages on the connection that carries the scans, so the answer waits behind scans already on their way, while the question does not. The offset then comes out too low by up to the stated uncertainty, and so do the times of everything on the page: latencies and `Scans behind` look better than they are.
@@ -193,7 +200,7 @@ python tools/stream-bench/stream_bench.py run --local --url https://localhost:18
 kill %1 %2
 ```
 
-`--local` reads this computer instead of a device. `--headless` opens no window and is meant for trying the tool only.
+Add `--format packed` for packed point clouds. `--local` reads this computer instead of a device, and the traffic for each viewer is then `not measured`. `--headless` opens no window and is meant for trying the tool only.
 
 ## Tests
 

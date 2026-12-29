@@ -144,6 +144,25 @@ def scans_behind(timed, period=None, late=0, every_period=True):
     return queue_depths(received, passed)
 
 
+def scans_unconfirmed(timed, late=0):
+    """Returns, for each scan that arrived, how many scans were written and not
+    decoded at the moment it was written, itself included.
+
+    A page confirms a scan when it has decoded it. Takes the same `timed` and
+    `late` as `scans_behind`.
+    """
+    written = [item["written"] for item in timed]
+    decoded = [
+        math.inf
+        if item["decoded"] is None
+        else max(
+            item["decoded"] + late * item["uncertainty"], math.nextafter(item["written"], math.inf)
+        )
+        for item in timed
+    ]
+    return [depth + 1 for depth in queue_depths(written, decoded)]
+
+
 def _timed_scans(scans, clock):
     """Returns the scans that have a timing message, with every time in
     milliseconds of the device's clock."""
@@ -185,8 +204,10 @@ def summarize_scans(report, offsets, ended_ms, period=None):
     scan from Zenoh. `scans_behind_range` holds the largest number of scans
     behind if only the scans that arrived count and the page's clock is as early
     as its uncertainty allows, and if every period of the sensor counts and the
-    clock is as late. When the page's record of scans is full, the summary
-    starts at the first scan in it.
+    clock is as late. `unconfirmed_range` holds the largest number of
+    `scans_unconfirmed` with the page's clock as early and as late as that. When
+    the page's record of scans is full, the summary starts at the first scan in
+    it.
     """
     scans = report.get("scans") or []
     if not scans:
@@ -252,6 +273,7 @@ def summarize_scans(report, offsets, ended_ms, period=None):
         max(scans_behind(timed, period, late=-1, every_period=False)),
         max(scans_behind(timed, period, late=1)),
     ]
+    summary["unconfirmed_range"] = [max(scans_unconfirmed(timed, late)) for late in (-1, 1)]
     return summary
 
 

@@ -187,9 +187,7 @@ def make_clouds():
         "empty": Cloud([*XYZ, *LABELS, REFLECT], []),
         "xyz-only": Cloud(XYZ, positions(rng, 64)),
     }
-    lidar = [
-        (*p, *label(rng, i), rng.randrange(256)) for i, p in enumerate(positions(rng, 400))
-    ]
+    lidar = [(*p, *label(rng, i), rng.randrange(256)) for i, p in enumerate(positions(rng, 400))]
     clouds["fusion-lidar"] = Cloud([*XYZ, *LABELS, REFLECT], lidar)
     clouds["fusion-lidar-plain"] = Cloud([*XYZ, *LABELS], [point[:-1] for point in lidar[:200]])
     clouds["big-endian"] = Cloud([*XYZ, *LABELS, REFLECT], lidar[:100], big_endian=True)
@@ -231,10 +229,7 @@ def make_clouds():
             ("normal", 20, "FLOAT32", 3),
             ("offset_ns", 40, "FLOAT64", 1),
         ],
-        [
-            (i, *p, i * 0.5, -1.0, 0.25, i * 1e-3)
-            for i, p in enumerate(positions(rng, 60))
-        ],
+        [(i, *p, i * 0.5, -1.0, 0.25, i * 1e-3) for i, p in enumerate(positions(rng, 60))],
         point_step=52,
         height=3,
         row_padding=10,

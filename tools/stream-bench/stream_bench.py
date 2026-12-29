@@ -46,6 +46,12 @@ def parse_arguments(argv=None):
         "--page-path", help="open this path instead; the page must provide window.streamTiming"
     )
     run.add_argument("--viewers", type=int, default=1, help="browser windows (default: 1)")
+    run.add_argument(
+        "--format",
+        choices=("plain", "packed"),
+        default="plain",
+        help="form in which the page asks for point clouds (default: plain)",
+    )
     run.add_argument("--source", required=True, help="where the data comes from: replay or live")
     run.add_argument("--network", required=True, help="for example wired, wifi or poor")
     run.add_argument("--browser", required=True, help="name of the computer that shows the page")
@@ -74,6 +80,12 @@ def parse_arguments(argv=None):
     survey.add_argument("--url", required=True, help="address of websrv, https://HOST")
     survey.add_argument("--duration", type=float, default=30, help="seconds (default: 30)")
     survey.add_argument("--compress", action="store_true", help="accept compressed messages")
+    survey.add_argument(
+        "--format",
+        choices=("plain", "packed"),
+        default="plain",
+        help="form of point clouds; packed ones are accepted compressed (default: plain)",
+    )
     survey.add_argument("--json", action="store_true", help="write JSON instead of a table")
     survey.add_argument("topics", nargs="+")
 
@@ -96,6 +108,7 @@ def parse_arguments(argv=None):
             arguments.viewers = 0
         if arguments.viewers == 0:
             arguments.page, arguments.page_path = "none", None
+            arguments.format = "plain"
         if arguments.viewers < 0 or arguments.repeats < 1:
             parser.error("--viewers must not be negative and --repeats must be at least 1")
         if arguments.scan_rate is not None and arguments.scan_rate <= 0:
@@ -136,15 +149,18 @@ def page_for(arguments):
     return page and {**page, "scans": page["topic"] is not None}
 
 
-def check_page(page, report, started_ms):
+def check_page(page, report, started_ms, scan_format="plain"):
     """Raises PageError unless `report` is of the known version, covers the
-    topic of `page`, has the scans it needs, and started at `started_ms`."""
+    topic of `page`, has the scans it needs, and started at `started_ms`. A
+    report that names the format of its scans must name `scan_format`."""
     if report.get("version") != PAGE_REPORT_VERSION:
         raise PageError(f"the page's report has the unknown version {report.get('version')}")
     if page["topic"] and report["topic"] != page["topic"]:
         raise PageError(f"the page showed {report['topic']}, not {page['topic']}")
     if report["startedMs"] != started_ms:
         raise PageError("the page started again during the run")
+    if report.get("format", scan_format) != scan_format:
+        raise PageError(f"the page received {report['format']} scans, not {scan_format} ones")
     if page["scans"] and not report["scans"]:
         raise PageError("the page received no scans")
 
@@ -188,7 +204,7 @@ async def measure_pages(viewers, taps, device, arguments):
     pages = [await viewer.read_report() for viewer in viewers]
     page = page_for(arguments)
     for (report, _), start in zip(pages, starts):
-        check_page(page, report, start)
+        check_page(page, report, start, arguments.format)
     topic_messages = [(tap, tap.messages, tap.disconnects) for tap in taps]
     host, samples = await readings
     return host, samples, pages, offsets, topic_messages, elapsed_s, window
@@ -211,6 +227,8 @@ async def run_once(arguments, device, versions, repeat):
             viewers.append(await stack.enter_async_context(viewer))
         for viewer in viewers:
             address = f"{arguments.url.rstrip('/')}{page['path']}?timing=true"
+            if arguments.format != "plain":
+                address += f"&format={arguments.format}"
             await viewer.open(address, page["scans"], page["color_mode"])
         browser = await viewers[0].describe() if viewers else None
 
@@ -236,6 +254,7 @@ async def run_once(arguments, device, versions, repeat):
             "source": arguments.source,
             "page": arguments.page_path or arguments.page,
             "viewers": arguments.viewers,
+            "format": arguments.format,
             "network": arguments.network,
             "browser": arguments.browser,
             "model": arguments.model,
@@ -245,6 +264,7 @@ async def run_once(arguments, device, versions, repeat):
         "note": arguments.note,
         "headless": arguments.headless,
         "url": arguments.url,
+        "local": arguments.local,
         "client": {
             "system": platform.platform(),
             "browser": browser,
@@ -274,6 +294,7 @@ def result_name(result):
         config["source"],
         config["page"],
         f"{config['viewers']}v",
+        *(["packed"] if config.get("format") == "packed" else []),
         config["network"],
         config["browser"],
         config["model"],
@@ -298,7 +319,11 @@ async def command_run(arguments):
 
 
 async def command_topics(arguments):
-    taps = [topics.TopicTap(arguments.url, topic, arguments.compress) for topic in arguments.topics]
+    packed = arguments.format == "packed"
+    taps = [
+        topics.TopicTap(arguments.url, topic, arguments.compress or packed, packed)
+        for topic in arguments.topics
+    ]
     async with topics.running(taps):
         await asyncio.sleep(1)
         for tap in taps:

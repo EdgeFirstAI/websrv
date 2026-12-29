@@ -229,7 +229,7 @@ impl GoalPublisher {
     }
 }
 
-fn error_response(status: StatusCode, error: String) -> Response {
+pub(crate) fn error_response(status: StatusCode, error: String) -> Response {
     (status, Json(serde_json::json!({ "error": error }))).into_response()
 }
 

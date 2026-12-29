@@ -283,6 +283,30 @@ Other responses to `POST`:
 
 `DELETE` takes no body and publishes the message that stands for "no goal": a `PoseStamped` with an empty `header.frame_id`, a zero position and the identity orientation. It answers `204` with no body, or `500` with `{"error": "..."}` when the message could not be published.
 
+### Navigation Controller Mode and Stop
+
+`POST /api/navigation/mode` switches the navigation controller between its preview and drive modes, `POST /api/navigation/stop` holds the operator's stop and `DELETE /api/navigation/stop` releases it. All three are served in system and user mode. websrv keeps no state for them and does not read the controller's status: what the controller does in each mode, and with a stop, is the controller's to decide, and a client reads the result from `controller/status` over `/api/rt`.
+
+Each request publishes one message on an application key, which the session namespace prefixes with the device hostname on the wire like the goal's. A message reaches the subscribers present when it is published and is not repeated, so a controller started afterwards has not received it.
+
+| Request | Zenoh key | Encoding | Payload |
+|---------|-----------|----------|---------|
+| `POST /api/navigation/mode` | `controller/mode` | `application/cdr;std_msgs/msg/UInt8` | `00 01 00 00`, then `03` for preview or `02` for drive |
+| `POST /api/navigation/stop` | `controller/stop` | `application/cdr;std_msgs/msg/Bool` | `00 01 00 00 01` |
+| `DELETE /api/navigation/stop` | `controller/stop` | `application/cdr;std_msgs/msg/Bool` | `00 01 00 00 00` |
+
+The mode values are those of `MODE_PREVIEW` and `MODE_DRIVE` in `edgefirst_msgs/ControllerStatus`.
+
+Request body of `POST /api/navigation/mode`, `application/json`:
+
+```json
+{ "mode": "preview" }
+```
+
+`mode` is `"preview"` (paths are planned, the robot is not driven) or `"drive"` (the robot is driven to its goal). The route answers `204` with no body, `400` with `{"error": "..."}` when the body is not JSON of that shape or names another mode, in which case nothing is published, or `500` with `{"error": "..."}` when the message could not be published.
+
+`POST` and `DELETE /api/navigation/stop` take no body; a body sent with `POST` is not read, so a stop is never refused for its form. Each answers `204` with no body, or `500` with `{"error": "..."}` when the message could not be published. The stop stays held until it is released: a client that loses its connection after `POST` leaves the robot stopped.
+
 ## MCAP Management
 
 ### File Operations
@@ -1397,6 +1421,8 @@ Intended for development, testing, or single-user installations.
 | Set config | Write `/etc/default/{service}` | Write `/etc/default/{service}` |
 | Topic availability | `GET /api/topics/status` | `GET /api/topics/status` |
 | Navigation goal | `POST` / `DELETE /api/navigation/goal` | `POST` / `DELETE /api/navigation/goal` |
+| Navigation controller mode | `POST /api/navigation/mode` | `POST /api/navigation/mode` |
+| Navigation controller stop | `POST` / `DELETE /api/navigation/stop` | `POST` / `DELETE /api/navigation/stop` |
 
 ### Systemd Socket Activation
 

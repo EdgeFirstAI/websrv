@@ -3,37 +3,69 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Usage: device_versions.sh DOCROOT
-# Writes "name<TAB>version" for the operating system, the EdgeFirst services
-# and the web UI in DOCROOT, with the first 12 digits of each SHA-256. A
-# service that is running is asked for its version at the path it runs from.
+# Writes "name<TAB>description" for the operating system, the EdgeFirst services
+# and the web UI in DOCROOT. A service is described by its program: the first 12
+# digits of the SHA-256, the size, the time of modification in UTC and the path.
+# The programs are only read.
 
-running() {
-    name=$(printf '%.15s' "$1")
-    for process in /proc/[0-9]*; do
-        comm=
-        { read -r comm <"$process/comm"; } 2>/dev/null
-        [ "$comm" = "$name" ] || continue
-        path=$(tr '\0' '\n' <"$process/cmdline" 2>/dev/null | head -n 1)
-        case $path in /*) [ -x "$path" ] && echo "$path" && return ;; esac
-    done
-    return 1
+os_release() { sed -n "s/^$1=//p" /etc/os-release | tr -d "\"'"; }
+
+digest() { sha256sum 2>/dev/null <"$1" | cut -c1-12; }
+
+# Sets load, pid and program to the state, main process and first command of the
+# systemd unit $1.
+read_unit() {
+    load= pid=0 program=
+    while IFS= read -r line; do
+        case $line in
+            LoadState=*) load=${line#*=} ;;
+            MainPID=*) pid=${line#*=} ;;
+            ExecStart=*path=*)
+                [ -n "$program" ] && continue
+                program=${line#*path=}
+                program=${program%% ;*}
+                ;;
+        esac
+    done <<END
+$(systemctl show -p LoadState -p MainPID -p ExecStart "$1.service" 2>/dev/null)
+END
 }
 
-digest() { sha256sum "$1" 2>/dev/null | cut -c1-12; }
+# Writes the description of the service $1.
+service() {
+    for unit in "edgefirst-$1" "$1"; do
+        read_unit "$unit"
+        [ "$load" = loaded ] && [ "$pid" != 0 ] && break
+    done
+    if [ "$load" != loaded ]; then
+        read_unit "edgefirst-$1"
+    fi
+    if [ "$load" != loaded ]; then
+        echo "not installed"
+        return
+    fi
+    file=$program
+    state=
+    if [ "$pid" = 0 ]; then
+        state=", not running"
+    elif running=$(readlink "/proc/$pid/exe" 2>/dev/null) && [ -r "/proc/$pid/exe" ]; then
+        program=$running
+        file=/proc/$pid/exe
+    fi
+    if [ -f "$file" ] && [ -r "$file" ]; then
+        modified=$(date -u -d "@$(stat -L -c %Y "$file")" '+%Y-%m-%d %H:%M:%S')
+        echo "$(digest "$file"), $(stat -L -c %s "$file") bytes, $modified, $program$state"
+    else
+        echo "unreadable, $program$state"
+    fi
+}
 
-(
-    . /etc/os-release
-    printf 'os\t%s %s\n' "$PRETTY_NAME" "$BUILD_ID"
-)
+printf 'os\t%s %s\n' "$(os_release PRETTY_NAME)" "$(os_release BUILD_ID)"
 printf 'kernel\t%s\n' "$(uname -r)"
 
-for service in camera model fusion lidarpub radarpub imu navsat recorder replay websrv \
+for name in camera model fusion lidarpub radarpub imu navsat recorder replay websrv \
     odometry costmap planner controller; do
-    program=$(running "edgefirst-$service") ||
-        program=$(command -v "edgefirst-$service") || continue
-    printf '%s\t%s (%s)\n' "$service" \
-        "$(timeout 5 "$program" --version </dev/null 2>/dev/null | head -n 1)" \
-        "$(digest "$program")"
+    printf '%s\t%s\n' "$name" "$(service "$name")"
 done
 
 if cd "$1" 2>/dev/null; then

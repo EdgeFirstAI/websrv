@@ -52,8 +52,9 @@ class Device:
         return parse_samples(await self.run(script, interval_s, count))
 
     async def versions(self, docroot):
-        """Returns the version of the system, of each service and of the web UI in
-        the device's directory `docroot`, by name."""
+        """Returns what identifies the system, the program of each service and
+        the web UI in the device's directory `docroot`, by name. No program of
+        a service is run."""
         output = await self.run((HERE / "device_versions.sh").read_text(), docroot)
         return dict(line.split("\t", 1) for line in output.splitlines() if "\t" in line)
 

@@ -1,6 +1,6 @@
 # Point Cloud Stream Baseline, YYYY-MM-DD
 
-Measured by NAME on DATE with `tools/stream-bench` at websrv version X.Y.Z.
+Measured by NAME on DATE with `tools/stream-bench` at websrv commit COMMIT.
 
 ## Summary
 
@@ -23,7 +23,7 @@ Two or three sentences: which targets are met today, which are not, and by how m
 
 ## Versions
 
-Paste the Versions table. Add the version of the web UI by hand: the table shows a digest of its files.
+Paste the Versions table. Add the versions of the services and the web UI by hand: the table identifies them by their files.
 
 ## Runs
 

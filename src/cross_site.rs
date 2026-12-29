@@ -1,14 +1,15 @@
 // Copyright 2026 Au-Zone Technologies Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Refusal of requests a browser makes for a page of another site.
+//! Refusal of state-changing requests a browser makes for a page of another
+//! site.
 
 use axum::extract::Request;
 use axum::http::header::{HOST, ORIGIN};
-use axum::http::{HeaderMap, StatusCode};
-use axum::middleware::Next;
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Json, Router};
 
 /// Header a browser sets to the relation between the page that makes a
 /// request and the server.
@@ -39,10 +40,17 @@ pub fn is_cross_site(headers: &HeaderMap) -> bool {
     }
 }
 
-/// Middleware that answers `403` with `{"error": "..."}` to a request for
-/// which [`is_cross_site`] holds, and passes any other request on.
-pub async fn refuse_cross_site(request: Request, next: Next) -> Response {
-    if is_cross_site(request.headers()) {
+/// Whether `method` can change state: any method other than `GET`, `HEAD` and
+/// `OPTIONS`.
+pub fn is_write(method: &Method) -> bool {
+    !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+/// Middleware that answers `403` with `{"error": "..."}` to a request whose
+/// method [`is_write`] and for which [`is_cross_site`] holds, and passes any
+/// other request on.
+pub async fn refuse_cross_site_writes(request: Request, next: Next) -> Response {
+    if is_write(request.method()) && is_cross_site(request.headers()) {
         let error = "requests from a page of another site are refused";
         return (
             StatusCode::FORBIDDEN,
@@ -51,6 +59,12 @@ pub async fn refuse_cross_site(request: Request, next: Next) -> Response {
             .into_response();
     }
     next.run(request).await
+}
+
+/// Puts [`refuse_cross_site_writes`] in front of every route of `router` and
+/// of its fallback.
+pub fn guard(router: Router) -> Router {
+    router.layer(middleware::from_fn(refuse_cross_site_writes))
 }
 
 #[cfg(test)]
@@ -63,6 +77,24 @@ mod tests {
             map.insert(name, value.parse().unwrap());
         }
         map
+    }
+
+    #[test]
+    fn every_method_but_get_head_and_options_is_a_write() {
+        for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            assert!(!is_write(&method), "{method}");
+        }
+        for method in [
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::CONNECT,
+            Method::TRACE,
+            Method::from_bytes(b"PURGE").unwrap(),
+        ] {
+            assert!(is_write(&method), "{method}");
+        }
     }
 
     #[test]

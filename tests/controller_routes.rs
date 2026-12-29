@@ -14,6 +14,7 @@ use common::{Samples, Wire};
 use edgefirst_websrv::controller::{
     routes, ControllerContext, ControllerPublisher, MODE_KEY, MODE_PATH, STOP_KEY, STOP_PATH,
 };
+use edgefirst_websrv::cross_site::guard;
 use zenoh::sample::Sample;
 
 const MODE_ENCODING: &str = "application/cdr;std_msgs/msg/UInt8";
@@ -45,7 +46,7 @@ async fn start_server() -> Server {
     let ctx = Arc::new(TestContext {
         controller: ControllerPublisher::new(wire.server_session.clone()),
     });
-    let app = routes::<TestContext>().with_state(ctx);
+    let app = guard(routes::<TestContext>().with_state(ctx));
     let base = common::serve(app).await;
     let stops = subscribers.remove(1);
     let modes = subscribers.remove(0);

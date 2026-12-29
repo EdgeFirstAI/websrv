@@ -2,8 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import hashlib
 import os
+import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import device
 
@@ -119,6 +124,74 @@ class ScriptTest(unittest.TestCase):
         versions = asyncio.run(device.Device().versions(str(device.HERE / "standin")))
         self.assertIn("kernel", versions)
         self.assertRegex(versions["webui"], "^[0-9a-f]{12}$")
+
+    def service_versions(self, directory, units):
+        """Returns the versions on a device whose systemd knows `units`, a
+        LoadState, a MainPID and a program by unit name."""
+        systemctl = Path(directory, "systemctl")
+        cases = "".join(
+            f"{unit}.service)\n"
+            f"echo 'MainPID={pid}'\n"
+            f"echo 'ExecStart={{ path={program} ; argv[]={program} --system ; pid=0 }}'\n"
+            f"echo 'LoadState={state}' ;;\n"
+            for unit, (state, pid, program) in units.items()
+        )
+        systemctl.write_text(
+            "#!/bin/sh\n"
+            '[ "$1" = show ] || exit 1\n'
+            "for unit; do :; done\ncase $unit in\n"
+            f"{cases}*) echo LoadState=not-found; echo MainPID=0 ;;\nesac\n"
+        )
+        systemctl.chmod(0o755)
+        path = f"{directory}:{os.environ['PATH']}"
+        with mock.patch.dict(os.environ, PATH=path):
+            return asyncio.run(device.Device().versions(directory))
+
+    def test_programs_are_read_and_not_run(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            marker = Path(directory, "was-run")
+            program = Path(directory, "edgefirst-program")
+            program.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+            program.chmod(0o755)
+            os.utime(program, (86400, 86400))
+            names = ("edgefirst-camera", "edgefirst-planner", "edgefirst-replay")
+            for name in names:
+                Path(directory, name).symlink_to(program)
+            versions = self.service_versions(
+                directory,
+                {
+                    "camera": ("loaded", 0, program),
+                    "edgefirst-planner": ("loaded", 0, program),
+                    "edgefirst-model": ("masked", 0, program),
+                    "fusion": ("loaded", 0, Path(directory, "missing")),
+                },
+            )
+            digest = hashlib.sha256(program.read_bytes()).hexdigest()[:12]
+            size = program.stat().st_size
+            expected = f"{digest}, {size} bytes, 1970-01-02 00:00:00, {program}, not running"
+            self.assertEqual(versions["camera"], expected)
+            self.assertEqual(versions["planner"], expected)
+            self.assertEqual(versions["model"], "not installed")
+            self.assertEqual(versions["replay"], "not installed")
+            self.assertEqual(versions["fusion"], f"unreadable, {directory}/missing, not running")
+            self.assertFalse(marker.exists())
+
+    def test_a_running_service_is_described_by_its_running_program(self):
+        running = os.path.realpath(sys.executable)
+        with open(running, "rb") as file:
+            digest = hashlib.file_digest(file, "sha256").hexdigest()[:12]
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            versions = self.service_versions(
+                directory,
+                {
+                    "edgefirst-websrv": ("loaded", 0, "/usr/bin/old"),
+                    "websrv": ("loaded", os.getpid(), "/usr/bin/wrapper"),
+                },
+            )
+        self.assertRegex(
+            versions["websrv"],
+            rf"^{digest}, {os.path.getsize(running)} bytes, [-0-9]+ [:0-9]+, {running}$",
+        )
 
     def test_a_failing_script_is_an_error(self):
         with self.assertRaisesRegex(RuntimeError, "exited with 3: no"):

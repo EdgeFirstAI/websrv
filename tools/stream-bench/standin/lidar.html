@@ -10,6 +10,7 @@
 const nowMs = () => performance.timeOrigin + performance.now()
 const select = document.getElementById('color-mode')
 const packed = new URLSearchParams(location.search).get('format') === 'packed'
+let received = 'plain'
 const canvas = document.getElementById('view').getContext('2d')
 let socket, pending, topic, startedMs, scans, frames, longTasks, memory, previousFrame
 let samples = []
@@ -77,6 +78,7 @@ function readPacked(buffer, view) {
 function onScan(buffer, arrivedMs) {
     const view = new DataView(buffer)
     const at = isPacked(view) ? 8 : 4
+    received = isPacked(view) ? 'packed' : 'plain'
     const scan = {
         sec: view.getInt32(at, true), nanosec: view.getUint32(at + 4, true), bytes: buffer.byteLength,
         receivedNs: null, writtenNs: null, arrivedMs, decodedMs: null, drawnMs: null,
@@ -134,7 +136,7 @@ connect('lidar/points')
 window.streamTiming = {
     reset,
     report: () => ({
-        version: 1, page: 'lidar', format: packed ? 'packed' : 'plain', topic, startedMs, offset: bestOffset(), scans,
+        version: 1, page: 'lidar', format: received, topic, startedMs, offset: bestOffset(), scans,
         frames: { count: frames.length, intervalsMs: frames }, longTasks, memory,
     }),
 }

@@ -107,7 +107,7 @@ python tools/stream-bench/stream_bench.py run \
   --out results/2026-12-29
 ```
 
-To see what packed point clouds change, make the same runs with `--format packed` and put the results in the same directory. The report then has a table with plain and packed side by side for each configuration that was run in both forms. The page's `report()` must have `format: 'packed'`. Without it, the tool takes the scans for plain ones and stops the run.
+To see what packed point clouds change, make the same runs with `--format packed` and put the results in the same directory. The report then has a table with plain and packed side by side for each configuration that was run in both forms. A run counts as packed only if the `report()` of every page has `format: 'packed'`. Otherwise it is shown as plain, with a warning.
 
 A page keeps the times of its newest 20 000 scans, which is 33 minutes at 10 scans a second. After a longer run, the report warns that the record was full and counts from the first scan in it.
 

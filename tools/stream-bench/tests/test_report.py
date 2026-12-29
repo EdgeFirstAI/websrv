@@ -280,6 +280,16 @@ class PackedTest(unittest.TestCase):
             rows = {r[0]: r for r in report.websrv_rows(list(now.values())[2], now, before)}
             self.assertEqual(rows[name][3], "missed")
 
+    def test_a_run_that_got_plain_scans_is_not_shown_as_packed(self):
+        warning = "1 runs asked for packed scans"
+        result = {**make_result(1), "requested_format": "packed"}
+        text = report.render([result])
+        self.assertIn(warning, text)
+        self.assertNotIn("page lidar, packed scans", text)
+        self.assertNotIn("_packed_", stream_bench.result_name(result))
+        self.assertNotIn(warning, report.render([{**make_packed(1), "requested_format": "packed"}]))
+        self.assertNotIn(warning, report.render([{**make_result(1), "requested_format": "plain"}]))
+
     def test_plain_and_packed_are_shown_side_by_side(self):
         idle = make_result(0, cpu=2)
         idle["device"]["sent_mbit_s"]["eth0"] = 4.0
@@ -344,13 +354,12 @@ class RenderTest(unittest.TestCase):
 class PagesTest(unittest.TestCase):
     PAGE = {"topic": "fusion/lidar", "scans": True}
 
-    def check(self, topic="fusion/lidar", started=5.0, scans=({},), version=1, **named):
+    def check(self, topic="fusion/lidar", started=5.0, scans=({},), version=1):
         page_report = {
             "version": version,
             "topic": topic,
             "startedMs": started,
             "scans": list(scans),
-            **named,
         }
         stream_bench.check_page(self.PAGE, page_report, 5.0)
 
@@ -361,15 +370,17 @@ class PagesTest(unittest.TestCase):
         with self.assertRaisesRegex(stream_bench.PageError, "lidar/points"):
             self.check(topic="lidar/points")
 
-    def test_scans_of_another_form_are_refused(self):
-        self.check(format="plain")
-        with self.assertRaisesRegex(stream_bench.PageError, "packed scans"):
-            self.check(format="packed")
-        page_report = {"version": 1, "topic": "fusion/lidar", "startedMs": 5.0, "scans": [{}]}
-        with self.assertRaisesRegex(stream_bench.PageError, "plain scans, not packed"):
-            stream_bench.check_page(self.PAGE, page_report, 5.0, "packed")
-        page_report["format"] = "packed"
-        stream_bench.check_page(self.PAGE, page_report, 5.0, "packed")
+    def test_only_pages_that_say_so_received_packed_scans(self):
+        packed, plain, silent = {"format": "packed"}, {"format": "plain"}, {}
+        for reports, expected in (
+            ([packed], "packed"),
+            ([packed, packed], "packed"),
+            ([plain], "plain"),
+            ([silent], "plain"),
+            ([packed, silent], "plain"),
+            ([], "plain"),
+        ):
+            self.assertEqual(stream_bench.received_format(reports), expected)
 
     def test_a_report_that_started_again_is_refused(self):
         with self.assertRaisesRegex(stream_bench.PageError, "started again"):

@@ -622,6 +622,15 @@ def warnings(results):
         found.append("The results were not all made with the same versions.")
     if any(result["headless"] for result in results):
         found.append("Some results were made without a browser window.")
+    unpacked = sum(
+        result.get("requested_format") == "packed" and scan_format(result) != "packed"
+        for result in results
+    )
+    if unpacked:
+        found.append(
+            f"{unpacked} runs asked for packed scans, but a page did not say that it received "
+            "them. They are shown as plain."
+        )
     early = sum(
         scans.get("arrived_before_received", 0) for r in results for scans in viewer_scans(r)
     )

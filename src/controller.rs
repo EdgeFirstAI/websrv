@@ -20,6 +20,8 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::fmt;
 use std::sync::Arc;
+use tokio::sync::Mutex;
+use tokio::task::JoinError;
 use zenoh::bytes::Encoding;
 use zenoh::qos::CongestionControl;
 use zenoh::Wait;
@@ -146,24 +148,31 @@ pub fn encode_stop(held: bool) -> Vec<u8> {
 }
 
 /// Publisher of the controller's mode on [`MODE_KEY`] and of the operator's
-/// stop on [`STOP_KEY`].
+/// stop on [`STOP_KEY`]. Messages are published one at a time, in the order
+/// they were asked for.
 pub struct ControllerPublisher {
     session: zenoh::Session,
+    turn: Arc<Mutex<()>>,
 }
 
 impl ControllerPublisher {
     /// Creates a publisher that publishes through `session`.
     pub fn new(session: zenoh::Session) -> Self {
-        Self { session }
+        Self {
+            session,
+            turn: Arc::default(),
+        }
     }
 
-    /// Publishes `mode`.
+    /// Publishes `mode`. Dropping the returned future before the message's
+    /// turn publishes nothing; from then on the message is published.
     pub async fn set_mode(&self, mode: DriveMode) -> anyhow::Result<()> {
         self.publish(MODE_KEY, MODE_SCHEMA, encode_mode(mode)).await
     }
 
     /// Publishes the operator's stop: held when `held` is `true`, released
-    /// otherwise.
+    /// otherwise. Dropping the returned future acts as it does for
+    /// [`set_mode`](Self::set_mode).
     pub async fn set_stop(&self, held: bool) -> anyhow::Result<()> {
         self.publish(STOP_KEY, STOP_SCHEMA, encode_stop(held)).await
     }
@@ -175,7 +184,7 @@ impl ControllerPublisher {
         cdr: Vec<u8>,
     ) -> anyhow::Result<()> {
         let session = self.session.clone();
-        tokio::task::spawn_blocking(move || {
+        in_turn(&self.turn, move || {
             session
                 .put(key, cdr)
                 .encoding(Encoding::APPLICATION_CDR.with_schema(schema))
@@ -186,6 +195,22 @@ impl ControllerPublisher {
         .map_err(|e| anyhow::anyhow!("publishing on {key} did not finish: {e}"))?
         .map_err(|e| anyhow::anyhow!("failed to publish on {key}: {e}"))
     }
+}
+
+/// Runs `work` on a blocking thread once all work given to `turn` earlier
+/// has finished or was dropped before it started. Work that has started
+/// finishes when the returned future is dropped; work that has not started
+/// by then is not run.
+async fn in_turn<R: Send + 'static>(
+    turn: &Arc<Mutex<()>>,
+    work: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, JoinError> {
+    let held = Arc::clone(turn).lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let _held = held;
+        work()
+    })
+    .await
 }
 
 /// Application state needed by the mode and stop handlers.
@@ -257,6 +282,72 @@ pub fn routes<T: ControllerContext>() -> Router<Arc<T>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::mpsc;
+
+    type Turn = Pin<Box<dyn Future<Output = Result<(), JoinError>>>>;
+
+    fn logged(turn: &Arc<Mutex<()>>, log: &mpsc::Sender<u8>, entry: u8) -> Turn {
+        let turn = Arc::clone(turn);
+        let log = log.clone();
+        Box::pin(async move { in_turn(&turn, move || log.send(entry).unwrap()).await })
+    }
+
+    fn stalled(
+        turn: &Arc<Mutex<()>>,
+        log: &mpsc::Sender<u8>,
+        entry: u8,
+    ) -> (Turn, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let turn = Arc::clone(turn);
+        let log = log.clone();
+        let (started, has_started) = mpsc::channel();
+        let (finish, may_finish) = mpsc::channel::<()>();
+        let work = move || {
+            started.send(()).unwrap();
+            may_finish.recv().unwrap();
+            log.send(entry).unwrap();
+        };
+        let stalled: Turn = Box::pin(async move { in_turn(&turn, work).await });
+        (stalled, has_started, finish)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn work_given_up_on_after_it_started_finishes_before_later_work() {
+        let turn = Arc::new(Mutex::new(()));
+        let (log, entries) = mpsc::channel();
+        let (mut first, has_started, finish) = stalled(&turn, &log, 1);
+        assert!(futures::poll!(&mut first).is_pending());
+        has_started.recv().unwrap();
+        let mut second = logged(&turn, &log, 2);
+        let mut third = logged(&turn, &log, 3);
+        assert!(futures::poll!(&mut second).is_pending());
+        assert!(futures::poll!(&mut third).is_pending());
+        drop(first);
+        assert!(entries.try_recv().is_err());
+        finish.send(()).unwrap();
+        second.await.unwrap();
+        third.await.unwrap();
+        assert_eq!(entries.try_iter().collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn work_given_up_on_before_its_turn_is_not_run() {
+        let turn = Arc::new(Mutex::new(()));
+        let (log, entries) = mpsc::channel();
+        let (mut first, has_started, finish) = stalled(&turn, &log, 1);
+        assert!(futures::poll!(&mut first).is_pending());
+        has_started.recv().unwrap();
+        let mut second = logged(&turn, &log, 2);
+        let mut third = logged(&turn, &log, 3);
+        assert!(futures::poll!(&mut second).is_pending());
+        assert!(futures::poll!(&mut third).is_pending());
+        drop(second);
+        finish.send(()).unwrap();
+        first.await.unwrap();
+        third.await.unwrap();
+        assert_eq!(entries.try_iter().collect::<Vec<_>>(), [1, 3]);
+    }
 
     #[test]
     fn modes_encode_their_controller_status_value() {

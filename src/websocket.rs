@@ -591,8 +591,16 @@ impl Drop for Membership {
     }
 }
 
+/// Returns whether `topic` can match more than one key.
+fn has_wildcard(topic: &str) -> bool {
+    topic.contains('*')
+}
+
 /// Forwards the samples of `topic` to the viewers of `relay` until `stop` is
 /// cancelled or the subscriber fails. The viewers' queues close on return.
+///
+/// Samples of a topic without a wildcard all count as samples of that key, also
+/// when they were published to a wildcard that matches it.
 async fn run_relay(
     relays: Arc<TopicRelays>,
     relay: Arc<Relay>,
@@ -609,6 +617,7 @@ async fn run_relay(
     };
     relays.active_subscribers.fetch_add(1, Ordering::Relaxed);
     debug!("Zenoh subscriber created for topic: {:?}", topic);
+    let only_key = (!has_wildcard(&topic)).then_some(topic.as_str());
 
     loop {
         tokio::select! {
@@ -620,7 +629,7 @@ async fn run_relay(
             sample = subscriber.recv_async() => {
                 match sample {
                     Ok(sample) => relay.forward(
-                        sample.key_expr().as_str(),
+                        only_key.unwrap_or(sample.key_expr().as_str()),
                         sample.encoding(),
                         sample.payload(),
                     ),

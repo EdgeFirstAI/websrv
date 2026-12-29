@@ -135,26 +135,27 @@ fn timing_message(stamp: Time, received_ns: u64, written_ns: u64) -> String {
     serde_json::to_string(&message).expect("a struct of integers serializes")
 }
 
-/// Returns the answer to `text`, or `None` if it is longer than
+/// Returns the number of a client's ping, or `None` if `text` is longer than
 /// [`MAX_CLIENT_TEXT`] or is not an object with a number as its only member,
 /// `ping`.
-fn answer_ping(text: &[u8], device_ns: u64) -> Option<String> {
+fn ping_number(text: &[u8]) -> Option<&RawValue> {
     if text.len() > MAX_CLIENT_TEXT {
         return None;
     }
     let message: HashMap<String, &RawValue> = serde_json::from_slice(text).ok()?;
-    let ping = message.get("ping").filter(|_| message.len() == 1)?;
-    if !ping
-        .get()
+    let ping = *message.get("ping").filter(|_| message.len() == 1)?;
+    ping.get()
         .starts_with(|c: char| c == '-' || c.is_ascii_digit())
-    {
-        return None;
-    }
-    serde_json::to_string(&PongMessage {
+        .then_some(ping)
+}
+
+/// Returns the answer to the ping with the number `ping`.
+fn pong_message(ping: &RawValue, device_ns: u64) -> String {
+    let message = PongMessage {
         pong: ping,
         device_ns,
-    })
-    .ok()
+    };
+    serde_json::to_string(&message).expect("two numbers serialize")
 }
 
 /// When the last pongs of a connection were sent.
@@ -875,13 +876,13 @@ where
                         break;
                     }
                     Some(frame) if timing && frame.opcode() == OpCode::Text => {
-                        let now = Instant::now();
-                        if !pong_limit.allows(now) {
-                            continue;
-                        }
-                        if let Some(pong) = answer_ping(frame.payload(), realtime_ns()) {
-                            pong_limit.record(now);
-                            if !send_frame(sink, Frame::text(pong)).await { break; }
+                        if let Some(ping) = ping_number(frame.payload()) {
+                            let now = Instant::now();
+                            if pong_limit.allows(now) {
+                                pong_limit.record(now);
+                                let pong = pong_message(ping, realtime_ns());
+                                if !send_frame(sink, Frame::text(pong)).await { break; }
+                            }
                         }
                     }
                     Some(_) => {}

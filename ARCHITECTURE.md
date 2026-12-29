@@ -123,7 +123,7 @@ graph LR
     subgraph "WebSrv - one relay per topic"
         Subscriber[Zenoh subscriber<br/>run_relay task]
         Queue[Queue<br/>64 messages]
-        Latest[Newest point cloud]
+        Latest[Newest point cloud<br/>of each key]
     end
 
     subgraph "WebSrv - one task per connection"
@@ -187,7 +187,7 @@ sequenceDiagram
 
 **One subscriber per topic.** The first connection to a topic starts its relay, and the connections that follow share it. `TopicRelays::join` counts the viewers under one lock, and the count goes down when the connection's `Membership` is dropped. The last one to leave removes the relay from the set and stops it, so a connection that arrives at that moment starts a new relay with its own subscriber. The relay copies each payload out of Zenoh once, and all connections write from that copy. It records the sample once for [Topic Availability](#topic-availability).
 
-**Point clouds: the newest wins.** A point cloud is a sample whose Zenoh encoding names the schema `sensor_msgs/msg/PointCloud2`, whatever its topic is called. A connection has the cloud being written and at most one waiting. A newer cloud replaces the waiting one, so a slow client continues with the newest cloud and never gets one older than the last it received. Clouds already handed to the operating system's send buffer are not replaced. A connection counts the clouds it skipped and logs them at most every 10 s, and once more when it ends.
+**Point clouds: the newest wins.** A point cloud is a sample whose Zenoh encoding names the schema `sensor_msgs/msg/PointCloud2`, whatever its topic is called. A connection has the cloud being written and at most one waiting for each Zenoh key. A newer cloud replaces the waiting one of the same key, so a slow client continues with the newest cloud and never gets one older than the last it received. Clouds already handed to the operating system's send buffer are not replaced. A connection to one topic has one key. A path with a wildcard, such as `/api/rt/lidar/*`, can match several: clouds of one key never replace those of another, and keys with a waiting cloud take turns. The first 16 keys that send clouds get a waiting place in the relay (`MAX_SCAN_KEYS`); clouds of any further key go through the queue. A connection counts the clouds that were replaced before it sent them or were still waiting when it ended, and logs them at most every 10 s, and once more when it ends.
 
 **Every other topic: a queue.** The connection gets every message in order. H.264 depends on it, since a missing frame breaks decoding until the next key frame. A connection may fall 64 messages behind; beyond that it loses the oldest ones, continues with the oldest still queued, and logs how many it lost.
 
@@ -195,7 +195,7 @@ sequenceDiagram
 
 **End of the subscriber.** The relay's task holds the only lasting reference to the sending side. When it ends (declare failure, receive error, shutdown), each connection sends what it still has queued or waiting and then a Close frame (1001), and the client reconnects to a new relay.
 
-In `serve_viewer`, the loop of a connection, the queue and the waiting place (`ScanSlot`) are separate branches, so either can be held back while the other, pings and client messages go on. A cloud that is held back stays in its place and is replaced by newer ones.
+In `serve_viewer`, the loop of a connection, the queue, the waiting clouds (`WaitingScans`), client messages and pings are separate branches of one `select!`. The loop writes one message at a time, so a write that takes long holds up all four.
 
 ### Zenoh Integration
 
@@ -1372,7 +1372,7 @@ sequenceDiagram
 ### Resource Usage
 
 **Memory**:
-- Topic connections: the newest point cloud of each viewed topic, and up to 64 queued messages of each other topic, shared by its connections; in addition the message each connection is writing
+- Topic connections: for each requested topic, the newest point cloud of each of up to 16 keys and up to 64 queued messages, shared by its connections; in addition the message each connection is writing
 - MCAP memory maps: Shared read-only mapping (minimal overhead)
 - Upload task registry: HashMap with task metadata only (not MCAP contents)
 

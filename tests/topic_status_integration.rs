@@ -57,6 +57,7 @@ struct Server {
     addr: std::net::SocketAddr,
     session: zenoh::Session,
     liveness: Arc<TopicLiveness>,
+    relays: Arc<TopicRelays>,
     shutdown: CancellationToken,
 }
 
@@ -83,10 +84,11 @@ async fn start_server_with(
         .await
         .expect("Failed to open Zenoh session");
     let liveness = Arc::new(TopicLiveness::new(builtin, config));
+    let relays = Arc::new(TopicRelays::new());
     let ctx = Arc::new(TestContext {
         err_stream: Arc::new(MessageStream::new()),
         zenoh_session: session.clone(),
-        topic_relays: Arc::new(TopicRelays::new()),
+        topic_relays: relays.clone(),
         liveness: liveness.clone(),
     });
     let app = Router::new()
@@ -110,6 +112,7 @@ async fn start_server_with(
         addr,
         session,
         liveness,
+        relays,
         shutdown,
     }
 }
@@ -424,9 +427,20 @@ async fn cycle_is_not_recorded_when_every_declare_fails() {
     shutdown.cancel();
 }
 
+async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_topic_is_not_sampled_until_its_last_client_leaves() {
-    let key = unique("watched");
+    let watched = unique("watched");
+    let other = unique("other");
     let config = LivenessConfig {
         refresh: Duration::from_millis(200),
         sample_window: Duration::from_millis(100),
@@ -439,25 +453,29 @@ async fn a_topic_is_not_sampled_until_its_last_client_leaves() {
     ] {
         zenoh_config.insert_json5(key, value).unwrap();
     }
-    let server = start_server_with(zenoh_config, &[&key], config).await;
-    let url = format!("ws://{}/api/rt/{key}", server.addr);
+    let server = start_server_with(zenoh_config, &[&watched, &other], config).await;
+    let samplers = || server.liveness.active_samplers();
+    let url = format!("ws://{}/api/rt/{watched}", server.addr);
     let (mut first, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     let (mut second, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    assert_eq!(server.relays.viewers(&watched), 2);
 
     first.close(None).await.unwrap();
-    while let Some(Ok(_)) = first.next().await {}
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    for _ in 0..60 {
-        assert_eq!(server.liveness.active_samplers(), 0);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    wait_until("the first client to leave", || {
+        server.relays.viewers(&watched) == 1
+    })
+    .await;
+    wait_until("the running cycle to end", || samplers() == 0).await;
+    for _ in 0..3 {
+        wait_until("a cycle to start", || samplers() > 0).await;
+        wait_until("the cycle to end", || {
+            let samplers = samplers();
+            assert!(samplers < 2, "the topic is sampled while it has a client");
+            samplers == 0
+        })
+        .await;
     }
 
     second.close(None).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while server.liveness.active_samplers() == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the topic is sampled again");
+    wait_until("both topics to be sampled", || samplers() == 2).await;
 }

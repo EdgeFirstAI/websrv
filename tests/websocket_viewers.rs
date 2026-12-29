@@ -16,7 +16,7 @@ use edgefirst_websrv::websocket::{
     websocket_handler, MessageStream, TopicRelays, WebSocketContext,
 };
 use futures::StreamExt;
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
@@ -26,6 +26,8 @@ use zenoh::bytes::Encoding;
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOUD_SCHEMA: &str = "sensor_msgs/msg/PointCloud2";
 const VIDEO_SCHEMA: &str = "foxglove_msgs/msg/CompressedVideo";
+/// Size asked for each socket's buffers. The kernel may give twice as much.
+const SOCKET_BUFFER: u32 = 64 * 1024;
 /// Payload that shows a client's subscriber is receiving.
 const PROBE: &[u8] = b"probe";
 
@@ -78,7 +80,10 @@ impl Server {
         let app = Router::new()
             .route("/api/rt/{*topic}", get(websocket_handler::<TestContext>))
             .with_state(ctx.clone());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(SOCKET_BUFFER).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(16).unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -118,7 +123,7 @@ impl Server {
     /// Connects to `topic` and returns once samples of the topic arrive.
     async fn connect(&self, topic: &str) -> Client {
         let socket = TcpSocket::new_v4().unwrap();
-        socket.set_recv_buffer_size(64 * 1024).unwrap();
+        socket.set_recv_buffer_size(SOCKET_BUFFER).unwrap();
         let stream = socket.connect(self.addr).await.unwrap();
         let url = format!("ws://{}/api/rt/{topic}/?compress=false", self.addr);
         let (ws, _) = tokio_tungstenite::client_async(&url, stream)
@@ -200,7 +205,7 @@ fn scan(sec: i32, size: usize) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_that_stops_reading_skips_to_the_newest_scan() {
-    const SCANS: i32 = 40;
+    const SCANS: i32 = 20;
     const SCAN_SIZE: usize = 2 << 20;
     let server = Server::start().await;
     let mut stalled = server.connect("test/scan").await;
@@ -219,7 +224,10 @@ async fn a_client_that_stops_reading_skips_to_the_newest_scan() {
         stamps.is_sorted_by(|a, b| a < b),
         "out of order: {stamps:?}"
     );
-    assert!(stamps.len() < SCANS as usize, "nothing was skipped");
+    assert!(
+        stamps.len() <= 2,
+        "more than one scan was sent before the newest: {stamps:?}"
+    );
 
     server
         .publish("test/scan", &scan(SCANS + 1, 400), CLOUD_SCHEMA)

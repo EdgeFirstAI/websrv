@@ -46,6 +46,9 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Messages held for a receiver that has not taken them yet.
 const QUEUE_LENGTH: usize = 64;
 
+/// Zenoh keys of one relay whose point clouds have a waiting place.
+const MAX_SCAN_KEYS: usize = 16;
+
 /// Shortest time between two log messages about the point clouds a connection
 /// skipped.
 const SKIP_LOG_INTERVAL: Duration = Duration::from_secs(10);
@@ -192,17 +195,30 @@ impl MessageStream {
 // Topic Relays
 // ============================================================================
 
-/// The newest point cloud of a topic and how many came before it.
-#[derive(Default)]
+/// The newest point cloud of one Zenoh key and how many came before it.
 struct LatestScan {
+    key: String,
     sequence: u64,
-    scan: Option<Scan>,
+    scan: Scan,
+}
+
+/// The newest point cloud of each Zenoh key a relay has received, for up to
+/// [`MAX_SCAN_KEYS`] keys. A key keeps its index.
+#[derive(Default)]
+struct LatestScans(Vec<LatestScan>);
+
+/// A message in a viewer's queue.
+#[derive(Clone)]
+enum Message {
+    Plain(Bytes),
+    /// A point cloud of a key without a waiting place.
+    Scan(Scan),
 }
 
 /// Hands the samples of one topic to the topic's viewers.
 struct Relay {
-    queue: broadcast::Sender<Bytes>,
-    scans: watch::Sender<LatestScan>,
+    queue: broadcast::Sender<Message>,
+    scans: watch::Sender<LatestScans>,
     observer: Mutex<Option<BridgeObserver>>,
 }
 
@@ -217,13 +233,22 @@ impl Relay {
 
     /// Returns a viewer of the messages sent from now on.
     fn viewer(&self) -> Viewer {
-        let mut scans = self.scans.subscribe();
-        let sequence = scans.borrow_and_update().sequence;
+        let mut latest = self.scans.subscribe();
+        let places = latest
+            .borrow_and_update()
+            .0
+            .iter()
+            .map(|latest| Place {
+                sequence: latest.sequence,
+                turn: 0,
+            })
+            .collect();
         Viewer {
             queue: self.queue.subscribe(),
-            scans: ScanSlot {
-                latest: scans,
-                sequence,
+            scans: WaitingScans {
+                latest,
+                places,
+                turn: 0,
                 skipped: 0,
             },
         }
@@ -248,7 +273,7 @@ impl Relay {
         }
         let data = Bytes::from(sample.payload().to_bytes().into_owned());
         if is_point_cloud(sample.encoding()) {
-            self.send_scan(data, received_ns);
+            self.send_scan(sample.key_expr().as_str(), data, received_ns);
         } else {
             self.send(data);
         }
@@ -256,55 +281,90 @@ impl Relay {
 
     /// Queues `data` for every viewer.
     fn send(&self, data: Bytes) {
-        let _ = self.queue.send(data);
+        let _ = self.queue.send(Message::Plain(data));
     }
 
-    /// Puts a point cloud in every viewer's waiting place.
-    fn send_scan(&self, data: Bytes, received_ns: u64) {
+    /// Puts a point cloud of `key` in the key's waiting place at every viewer,
+    /// or queues it if [`MAX_SCAN_KEYS`] other keys have the places.
+    fn send_scan(&self, key: &str, data: Bytes, received_ns: u64) {
         let stamp = Header::from_cdr(&data[..])
             .ok()
             .map(|header| header.stamp());
-        let mut scan = Some(Scan {
+        let mut scan = Scan {
             data,
             stamp,
             received_ns,
+        };
+        let placed = self.scans.send_if_modified(|LatestScans(latest)| {
+            if let Some(latest) = latest.iter_mut().find(|latest| latest.key == key) {
+                latest.sequence += 1;
+                std::mem::swap(&mut latest.scan, &mut scan);
+            } else if latest.len() < MAX_SCAN_KEYS {
+                latest.push(LatestScan {
+                    key: key.to_string(),
+                    sequence: 1,
+                    scan: scan.clone(),
+                });
+            } else {
+                return false;
+            }
+            true
         });
-        self.scans.send_modify(|latest| {
-            latest.sequence += 1;
-            std::mem::swap(&mut latest.scan, &mut scan);
-        });
+        if !placed {
+            let _ = self.queue.send(Message::Scan(scan));
+        }
     }
 }
 
 /// One connection's view of a topic.
 struct Viewer {
-    /// Every message that is not a point cloud, in order. Closes when the
+    /// Every message without a waiting place, in order. Closes when the
     /// topic's subscriber ends.
-    queue: broadcast::Receiver<Bytes>,
-    /// The point cloud waiting to be sent.
-    scans: ScanSlot,
+    queue: broadcast::Receiver<Message>,
+    /// The point clouds waiting to be sent.
+    scans: WaitingScans,
 }
 
-/// A place for one waiting point cloud, in which a newer cloud replaces an
-/// older one.
-struct ScanSlot {
-    latest: watch::Receiver<LatestScan>,
-    /// Sequence number of the last cloud taken.
+/// A connection's position in the point clouds of one Zenoh key.
+#[derive(Default)]
+struct Place {
+    /// Sequence number of the last cloud taken or skipped.
     sequence: u64,
+    /// Turn in which a cloud was last taken, or 0.
+    turn: u64,
+}
+
+/// One waiting point cloud for each Zenoh key. A newer cloud replaces an older
+/// one of the same key.
+struct WaitingScans {
+    latest: watch::Receiver<LatestScans>,
+    /// Positions by the index of the key in `latest`.
+    places: Vec<Place>,
+    /// Clouds taken so far.
+    turn: u64,
     /// Clouds replaced before they were taken.
     skipped: u64,
 }
 
-impl ScanSlot {
-    /// Takes the waiting cloud, if there is one.
+impl WaitingScans {
+    /// Takes the waiting cloud of the key that was served least recently, if
+    /// any cloud is waiting.
     fn take(&mut self) -> Option<Scan> {
         let latest = self.latest.borrow_and_update();
-        if latest.sequence == self.sequence {
-            return None;
-        }
-        self.skipped += latest.sequence - self.sequence - 1;
-        self.sequence = latest.sequence;
-        latest.scan.clone()
+        self.places.resize_with(latest.0.len(), Place::default);
+        let (place, latest) = self
+            .places
+            .iter_mut()
+            .zip(&latest.0)
+            .filter(|(place, latest)| place.sequence < latest.sequence)
+            .min_by_key(|(place, _)| place.turn)?;
+        self.turn += 1;
+        self.skipped += latest.sequence - place.sequence - 1;
+        *place = Place {
+            sequence: latest.sequence,
+            turn: self.turn,
+        };
+        Some(latest.scan.clone())
     }
 
     /// Waits for a cloud and takes it. Never returns once the topic's
@@ -319,6 +379,17 @@ impl ScanSlot {
                 std::future::pending::<()>().await;
             }
         }
+    }
+
+    /// Discards the waiting clouds and returns how many clouds were skipped in
+    /// all, including those.
+    fn finish(mut self) -> u64 {
+        let latest = self.latest.borrow_and_update();
+        self.places.resize_with(latest.0.len(), Place::default);
+        for (place, latest) in self.places.iter().zip(&latest.0) {
+            self.skipped += latest.sequence - place.sequence;
+        }
+        self.skipped
     }
 }
 
@@ -349,6 +420,11 @@ impl TopicRelays {
     /// Number of Zenoh subscribers currently declared for viewers.
     pub fn active_subscribers(&self) -> usize {
         self.active_subscribers.load(Ordering::Relaxed)
+    }
+
+    /// Number of connections to `topic`.
+    pub fn viewers(&self, topic: &str) -> usize {
+        self.lock().get(topic).map_or(0, |entry| entry.viewers)
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, RelayEntry>> {
@@ -622,14 +698,16 @@ fn log_skipped(topic: &str, count: u64, total: u64) {
 /// write fails or the topic's subscriber ends.
 ///
 /// With `timing`, point clouds are followed by timing messages and pings in
-/// `stream` are answered.
+/// `stream` are answered. Returns how many point clouds were replaced
+/// before they were sent or were still waiting at the end.
 async fn serve_viewer<S, C>(
     mut viewer: Viewer,
     topic: &str,
     timing: bool,
     sink: &mut S,
     stream: &mut C,
-) where
+) -> u64
+where
     S: Sink<Frame> + Unpin,
     C: Stream<Item = Frame> + Unpin,
 {
@@ -637,19 +715,22 @@ async fn serve_viewer<S, C>(
     let mut ping_interval =
         tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
 
-    loop {
+    'serving: loop {
         tokio::select! {
             message = viewer.queue.recv() => {
                 match message {
-                    Ok(data) => {
+                    Ok(Message::Plain(data)) => {
                         if !send_frame(sink, Frame::binary(data)).await { break; }
+                    }
+                    Ok(Message::Scan(scan)) => {
+                        if !send_scan(sink, scan, timing).await { break; }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warn!("WebSocket {topic} lagged by {n} messages, resuming with the oldest still queued");
                     }
                     Err(broadcast::error::RecvError::Closed) => {
-                        if let Some(scan) = viewer.scans.take() {
-                            if !send_scan(sink, scan, timing).await { break; }
+                        while let Some(scan) = viewer.scans.take() {
+                            if !send_scan(sink, scan, timing).await { break 'serving; }
                         }
                         warn!("Zenoh subscriber ended, closing WebSocket");
                         let close = Frame::close(CloseCode::Away, b"subscriber ended");
@@ -693,9 +774,11 @@ async fn serve_viewer<S, C>(
         }
     }
 
-    if let Some(count) = skip_log.rest(viewer.scans.skipped) {
-        log_skipped(topic, count, viewer.scans.skipped);
+    let skipped = viewer.scans.finish();
+    if let Some(count) = skip_log.rest(skipped) {
+        log_skipped(topic, count, skipped);
     }
+    skipped
 }
 
 /// WebSocket handler for `/api/rt/{*topic}` routes.
@@ -838,6 +921,7 @@ pub async fn websocket_handler_errors<T: WebSocketContext>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::topics::{LivenessConfig, TopicLiveness};
     use futures::channel::mpsc;
     use futures::future::{BoxFuture, FutureExt};
 
@@ -894,6 +978,8 @@ mod tests {
         );
     }
 
+    const KEY: &str = "lidar/points";
+
     /// CDR of a header, with `sec` as its stamp, and the start of a cloud.
     fn cloud(sec: i32) -> Bytes {
         let stamp = Time { sec, nanosec: 5 };
@@ -921,13 +1007,12 @@ mod tests {
     }
 
     /// Returns a client and the future that serves it as a viewer of `relay`.
-    fn connect(relay: &Relay, timing: bool) -> (Client, BoxFuture<'static, ()>) {
+    fn connect(relay: &Relay, timing: bool) -> (Client, BoxFuture<'static, u64>) {
         let viewer = relay.viewer();
         let (mut sink, frames) = mpsc::channel(0);
         let (to_server, mut stream) = mpsc::unbounded();
-        let serving = async move {
-            serve_viewer(viewer, "test", timing, &mut sink, &mut stream).await;
-        };
+        let serving =
+            async move { serve_viewer(viewer, "test", timing, &mut sink, &mut stream).await };
         let client = Client {
             frames,
             _to_server: to_server,
@@ -936,12 +1021,12 @@ mod tests {
     }
 
     /// Runs `serving` until it waits.
-    async fn run(serving: &mut BoxFuture<'static, ()>) {
+    async fn run(serving: &mut BoxFuture<'static, u64>) {
         assert!(futures::poll!(serving).is_pending());
     }
 
     /// Reads and serves until nothing more is written.
-    async fn read_all(client: &mut Client, serving: &mut BoxFuture<'static, ()>) -> Vec<Frame> {
+    async fn read_all(client: &mut Client, serving: &mut BoxFuture<'static, u64>) -> Vec<Frame> {
         let mut frames = Vec::new();
         run(serving).await;
         while let Some(frame) = client.read() {
@@ -959,16 +1044,16 @@ mod tests {
     async fn a_client_that_resumes_gets_the_newest_scan_next() {
         let relay = Relay::new();
         let (mut client, mut serving) = connect(&relay, false);
-        relay.send_scan(cloud(1), 0);
+        relay.send_scan(KEY, cloud(1), 0);
         run(&mut serving).await;
         for sec in 2..=9 {
-            relay.send_scan(cloud(sec), 0);
+            relay.send_scan(KEY, cloud(sec), 0);
             run(&mut serving).await;
         }
         let frames = read_all(&mut client, &mut serving).await;
         assert_eq!(payloads(&frames), [cloud(1), cloud(9)]);
 
-        relay.send_scan(cloud(10), 0);
+        relay.send_scan(KEY, cloud(10), 0);
         let frames = read_all(&mut client, &mut serving).await;
         assert_eq!(payloads(&frames), [cloud(10)]);
     }
@@ -977,10 +1062,10 @@ mod tests {
     async fn a_skipped_scan_gets_no_timing() {
         let relay = Relay::new();
         let (mut client, mut serving) = connect(&relay, true);
-        relay.send_scan(cloud(1), 11);
+        relay.send_scan(KEY, cloud(1), 11);
         run(&mut serving).await;
-        relay.send_scan(cloud(2), 12);
-        relay.send_scan(cloud(3), 13);
+        relay.send_scan(KEY, cloud(2), 12);
+        relay.send_scan(KEY, cloud(3), 13);
         let frames = read_all(&mut client, &mut serving).await;
         assert_eq!(frames.len(), 4);
         for (pair, (sec, received_ns)) in frames.chunks(2).zip([(1, 11), (3, 13)]) {
@@ -997,8 +1082,8 @@ mod tests {
     async fn a_scan_without_a_readable_stamp_is_replaced_like_any_other() {
         let relay = Relay::new();
         let (mut client, mut serving) = connect(&relay, true);
-        relay.send_scan(Bytes::from_static(b"old"), 0);
-        relay.send_scan(Bytes::from_static(b"new"), 0);
+        relay.send_scan(KEY, Bytes::from_static(b"old"), 0);
+        relay.send_scan(KEY, Bytes::from_static(b"new"), 0);
         let frames = read_all(&mut client, &mut serving).await;
         assert_eq!(payloads(&frames), ["new"]);
     }
@@ -1009,7 +1094,7 @@ mod tests {
         let (mut stalled, mut stalled_serving) = connect(&relay, false);
         let (mut reading, mut reading_serving) = connect(&relay, false);
         for sec in 1..=5 {
-            relay.send_scan(cloud(sec), 0);
+            relay.send_scan(KEY, cloud(sec), 0);
             run(&mut stalled_serving).await;
             let frames = read_all(&mut reading, &mut reading_serving).await;
             assert_eq!(payloads(&frames), [cloud(sec)]);
@@ -1025,7 +1110,7 @@ mod tests {
         let (mut b, mut b_serving) = connect(&relay, false);
         let scan = cloud(1);
         let video = Bytes::from_static(b"frame");
-        relay.send_scan(scan.clone(), 0);
+        relay.send_scan(KEY, scan.clone(), 0);
         relay.send(video.clone());
         for (client, serving) in [(&mut a, &mut a_serving), (&mut b, &mut b_serving)] {
             let mut sent: Vec<_> = payloads(&read_all(client, serving).await)
@@ -1059,9 +1144,9 @@ mod tests {
     async fn a_waiting_scan_is_sent_before_the_connection_closes() {
         let relay = Relay::new();
         let (mut client, mut serving) = connect(&relay, false);
-        relay.send_scan(cloud(1), 0);
+        relay.send_scan(KEY, cloud(1), 0);
         run(&mut serving).await;
-        relay.send_scan(cloud(2), 0);
+        relay.send_scan(KEY, cloud(2), 0);
         drop(relay);
         for sec in [1, 2] {
             assert_eq!(client.read().unwrap().payload(), &cloud(sec));
@@ -1073,21 +1158,103 @@ mod tests {
         assert!(futures::poll!(serving.as_mut()).is_ready());
     }
 
+    #[tokio::test]
+    async fn only_the_viewer_with_timing_gets_timing() {
+        let relay = Relay::new();
+        let (mut timed, mut timed_serving) = connect(&relay, true);
+        let (mut untimed, mut untimed_serving) = connect(&relay, false);
+        for sec in 1..=3 {
+            relay.send_scan(KEY, cloud(sec), 0);
+            let frames = read_all(&mut untimed, &mut untimed_serving).await;
+            assert_eq!(payloads(&frames), [cloud(sec)]);
+            let frames = read_all(&mut timed, &mut timed_serving).await;
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0].payload(), &cloud(sec));
+            assert_eq!(frames[1].opcode(), OpCode::Text);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scans_that_arrive_during_the_last_write_are_counted() {
+        let relay = Relay::new();
+        let (_client, mut serving) = connect(&relay, false);
+        relay.send_scan(KEY, cloud(1), 0);
+        run(&mut serving).await;
+        for sec in 2..=50 {
+            relay.send_scan(KEY, cloud(sec), 0);
+        }
+        let start = tokio::time::Instant::now();
+        assert_eq!(serving.await, 49);
+        assert!(start.elapsed() >= SEND_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn a_scan_does_not_replace_one_of_another_key() {
+        let relay = Relay::new();
+        let (mut client, mut serving) = connect(&relay, false);
+        relay.send_scan("lidar/points", cloud(1), 0);
+        run(&mut serving).await;
+        relay.send_scan("lidar/clusters", cloud(100), 0);
+        relay.send_scan("lidar/points", cloud(2), 0);
+        relay.send_scan("lidar/points", cloud(3), 0);
+        let frames = read_all(&mut client, &mut serving).await;
+        assert_eq!(payloads(&frames), [cloud(1), cloud(100), cloud(3)]);
+        drop(client);
+        assert_eq!(serving.await, 1);
+    }
+
+    #[test]
+    fn keys_with_waiting_scans_take_turns() {
+        let relay = Relay::new();
+        let mut viewer = relay.viewer();
+        let mut taken = Vec::new();
+        for sec in 0..6 {
+            relay.send_scan("a", cloud(sec), 0);
+            relay.send_scan("b", cloud(100 + sec), 0);
+            taken.push(viewer.scans.take().unwrap().data);
+        }
+        let expected = [0, 101, 2, 103, 4, 105].map(cloud);
+        assert_eq!(taken, expected);
+    }
+
+    #[tokio::test]
+    async fn scans_of_keys_without_a_waiting_place_are_queued() {
+        let relay = Relay::new();
+        let (mut client, mut serving) = connect(&relay, true);
+        let last = MAX_SCAN_KEYS as i32 + 1;
+        for sec in 1..=last {
+            relay.send_scan(&format!("cloud/{sec}"), cloud(sec), 0);
+        }
+        relay.send_scan(&format!("cloud/{last}"), cloud(last + 1), 0);
+        let frames = read_all(&mut client, &mut serving).await;
+        assert!(frames
+            .chunks(2)
+            .all(|pair| pair[1].opcode() == OpCode::Text));
+        let mut sent: Vec<_> = payloads(&frames).into_iter().step_by(2).collect();
+        sent.sort();
+        let mut expected: Vec<_> = (1..=last + 1).map(cloud).collect();
+        expected.sort();
+        assert_eq!(sent, expected);
+    }
+
     #[test]
     fn a_viewer_counts_the_scans_it_skipped() {
         let relay = Relay::new();
-        relay.send_scan(cloud(1), 0);
+        relay.send_scan(KEY, cloud(1), 0);
         let mut viewer = relay.viewer();
         assert!(viewer.scans.take().is_none());
         for sec in 2..=5 {
-            relay.send_scan(cloud(sec), 0);
+            relay.send_scan(KEY, cloud(sec), 0);
         }
         assert_eq!(viewer.scans.take().unwrap().data, cloud(5));
         assert_eq!(viewer.scans.skipped, 3);
-        relay.send_scan(cloud(6), 0);
+        relay.send_scan(KEY, cloud(6), 0);
         assert_eq!(viewer.scans.take().unwrap().data, cloud(6));
         assert_eq!(viewer.scans.skipped, 3);
         assert!(viewer.scans.take().is_none());
+        relay.send_scan(KEY, cloud(7), 0);
+        relay.send_scan(KEY, cloud(8), 0);
+        assert_eq!(viewer.scans.finish(), 5);
     }
 
     #[test]
@@ -1140,6 +1307,13 @@ mod tests {
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
     }
 
+    fn plain(message: Message) -> Bytes {
+        match message {
+            Message::Plain(data) => data,
+            Message::Scan(_) => panic!("expected a message that is not a point cloud"),
+        }
+    }
+
     /// Publishes on `topic` until `viewer` receives a sample.
     async fn receive(session: &zenoh::Session, topic: &str, viewer: &mut Viewer) {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -1147,7 +1321,7 @@ mod tests {
                 session.put(topic, b"sample".as_slice()).await.unwrap();
                 tokio::select! {
                     message = viewer.queue.recv() => {
-                        assert_eq!(message.unwrap(), "sample");
+                        assert_eq!(plain(message.unwrap()), "sample");
                         return;
                     }
                     _ = tokio::time::sleep(Duration::from_millis(5)) => {}
@@ -1179,6 +1353,52 @@ mod tests {
         assert!(relays.lock().is_empty());
         wait_until("the subscriber to end", || relays.active_subscribers() == 0).await;
         assert!(!publisher.matching_status().await.unwrap().matching());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sample_is_observed_once_for_all_viewers() {
+        const TOPIC: &str = "test/observed";
+        const SAMPLES: u8 = 20;
+        let session = local_session().await;
+        let relays = Arc::new(TopicRelays::new());
+        let liveness = TopicLiveness::new(&[TOPIC], LivenessConfig::default());
+        let sightings = liveness.bridge(TOPIC).unwrap();
+        let (mut first, _first) = relays.join(TOPIC, &session, None, liveness.bridge(TOPIC));
+        let (mut second, _second) = relays.join(TOPIC, &session, None, liveness.bridge(TOPIC));
+        wait_until("the subscriber", || relays.active_subscribers() == 1).await;
+        for i in 0..SAMPLES {
+            session.put(TOPIC, vec![i]).await.unwrap();
+        }
+        for viewer in [&mut first, &mut second] {
+            for i in 0..SAMPLES {
+                let message = tokio::time::timeout(Duration::from_secs(10), viewer.queue.recv())
+                    .await
+                    .expect("the viewer received nothing");
+                assert_eq!(plain(message.unwrap()), vec![i]);
+            }
+        }
+        assert_eq!(sightings.count(), usize::from(SAMPLES));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wildcard_keeps_the_newest_scan_of_each_topic() {
+        let session = local_session().await;
+        let relays = Arc::new(TopicRelays::new());
+        let (mut viewer, _membership) = relays.join("lidar/*", &session, None, None);
+        wait_until("the subscriber", || relays.active_subscribers() == 1).await;
+        for (key, sec) in [("clusters", 100), ("points", 1), ("points", 2)] {
+            session
+                .put(format!("lidar/{key}"), cloud(sec).to_vec())
+                .encoding(Encoding::APPLICATION_CDR.with_schema(POINT_CLOUD_SCHEMA))
+                .await
+                .unwrap();
+        }
+        session.put("lidar/end", b"end".as_slice()).await.unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(10), viewer.queue.recv()).await;
+        assert_eq!(plain(end.unwrap().unwrap()), "end");
+        assert_eq!(viewer.scans.take().unwrap().data, cloud(100));
+        assert_eq!(viewer.scans.take().unwrap().data, cloud(2));
+        assert_eq!(viewer.scans.finish(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

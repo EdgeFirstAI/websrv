@@ -10,6 +10,7 @@ mod common;
 
 use std::sync::Arc;
 
+use axum::http::uri::Scheme;
 use common::{Samples, Wire};
 use edgefirst_websrv::controller::{
     routes, ControllerContext, ControllerPublisher, MODE_KEY, MODE_PATH, STOP_KEY, STOP_PATH,
@@ -32,6 +33,7 @@ impl ControllerContext for TestContext {
 struct Server {
     mode_url: String,
     stop_url: String,
+    https_origin: String,
     modes: Samples,
     stops: Samples,
     wire: Wire,
@@ -45,7 +47,7 @@ async fn start_server() -> Server {
     let ctx = Arc::new(TestContext {
         controller: ControllerPublisher::new(wire.server_session.clone()),
     });
-    let app = routes::<TestContext>().with_state(ctx);
+    let app = routes::<TestContext>(Scheme::HTTP).with_state(ctx);
     let base = common::serve(app).await;
     let stops = subscribers.remove(1);
     let modes = subscribers.remove(0);
@@ -53,6 +55,7 @@ async fn start_server() -> Server {
     Server {
         mode_url: format!("{base}{MODE_PATH}"),
         stop_url: format!("{base}{STOP_PATH}"),
+        https_origin: base.replacen("http://", "https://", 1),
         modes,
         stops,
         wire,
@@ -104,6 +107,10 @@ async fn modes_other_than_preview_and_drive_are_rejected_and_publish_nothing() {
         r#"{"mode":2}"#,
         r#"{"mode":null}"#,
         r#"{"mode":["drive"]}"#,
+        r#"{"mode":{"drive":null}}"#,
+        r#"{"mode":"drive","mode":"preview"}"#,
+        r#"{"mode":"drive","force":true}"#,
+        r#"["drive"]"#,
         "{}",
         r#""drive""#,
         "not json",
@@ -266,6 +273,7 @@ async fn requests_from_a_page_of_another_site_are_refused_and_publish_nothing() 
         ("sec-fetch-site", "same-site"),
         ("origin", "https://example.com"),
         ("origin", "null"),
+        ("origin", server.https_origin.as_str()),
     ] {
         for request in [
             client.post(&server.stop_url),

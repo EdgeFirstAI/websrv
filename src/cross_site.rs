@@ -3,8 +3,9 @@
 
 //! Refusal of requests a browser makes for a page of another site.
 
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::header::{HOST, ORIGIN};
+use axum::http::uri::Scheme;
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -14,14 +15,15 @@ use axum::Json;
 /// request and the server.
 pub const SEC_FETCH_SITE: &str = "sec-fetch-site";
 
-/// Whether `headers` are those of a request made for a page of another site.
+/// Whether `headers` are those of a request made for a page of another site,
+/// for a server reached with `scheme`.
 ///
 /// With a `Sec-Fetch-Site` header, any value other than `same-origin` and
-/// `none` is. Without one, an `Origin` header is when its host and port
-/// differ from the `Host` header or there is no `Host` header; the default
-/// port of the origin's scheme, 443 for `https` and 80 otherwise, is the same
-/// as no port in both. A request with neither header is not.
-pub fn is_cross_site(headers: &HeaderMap) -> bool {
+/// `none` is. Without one, an `Origin` header is unless its scheme is `scheme`
+/// and its host and port are those of the `Host` header; the default port of
+/// `scheme`, 443 for `https` and 80 otherwise, is the same as no port in both.
+/// A request with neither header is not.
+pub fn is_cross_site(headers: &HeaderMap, scheme: &Scheme) -> bool {
     if let Some(site) = headers.get(SEC_FETCH_SITE) {
         return !matches!(site.as_bytes(), b"same-origin" | b"none");
     }
@@ -33,28 +35,32 @@ pub fn is_cross_site(headers: &HeaderMap) -> bool {
         .ok()
         .and_then(|origin| origin.split_once("://"));
     let host = headers.get(HOST).and_then(|host| host.to_str().ok());
-    match (origin, host) {
-        (Some((scheme, authority)), Some(host)) => {
-            let default_port = if scheme.eq_ignore_ascii_case("https") {
-                ":443"
-            } else {
-                ":80"
-            };
-            let bare = |authority: &str| -> usize {
-                authority
-                    .strip_suffix(default_port)
-                    .map_or(authority.len(), str::len)
-            };
-            !authority[..bare(authority)].eq_ignore_ascii_case(&host[..bare(host)])
-        }
-        _ => true,
-    }
+    let (Some((origin_scheme, authority)), Some(host)) = (origin, host) else {
+        return true;
+    };
+    let default_port = if *scheme == Scheme::HTTPS {
+        ":443"
+    } else {
+        ":80"
+    };
+    let bare = |authority: &str| -> usize {
+        authority
+            .strip_suffix(default_port)
+            .map_or(authority.len(), str::len)
+    };
+    !origin_scheme.eq_ignore_ascii_case(scheme.as_str())
+        || !authority[..bare(authority)].eq_ignore_ascii_case(&host[..bare(host)])
 }
 
 /// Middleware that answers `403` with `{"error": "..."}` to a request for
-/// which [`is_cross_site`] holds, and passes any other request on.
-pub async fn refuse_cross_site(request: Request, next: Next) -> Response {
-    if is_cross_site(request.headers()) {
+/// which [`is_cross_site`] holds for the scheme in its state, and passes any
+/// other request on.
+pub async fn refuse_cross_site(
+    State(scheme): State<Scheme>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if is_cross_site(request.headers(), &scheme) {
         let error = "requests from a page of another site are refused";
         return (
             StatusCode::FORBIDDEN,
@@ -79,15 +85,17 @@ mod tests {
 
     #[test]
     fn a_request_without_browser_headers_is_not_cross_site() {
-        assert!(!is_cross_site(&headers(&[])));
-        assert!(!is_cross_site(&headers(&[("host", "unit.local")])));
+        for scheme in [Scheme::HTTP, Scheme::HTTPS] {
+            assert!(!is_cross_site(&headers(&[]), &scheme));
+            assert!(!is_cross_site(&headers(&[("host", "unit.local")]), &scheme));
+        }
     }
 
     #[test]
     fn sec_fetch_site_decides_when_present() {
         for site in ["same-origin", "none"] {
             let request = headers(&[("sec-fetch-site", site), ("origin", "https://other.test")]);
-            assert!(!is_cross_site(&request), "{site}");
+            assert!(!is_cross_site(&request, &Scheme::HTTPS), "{site}");
         }
         for site in ["cross-site", "same-site", "", "SAME-ORIGIN"] {
             let request = headers(&[
@@ -95,39 +103,52 @@ mod tests {
                 ("origin", "https://unit.local"),
                 ("host", "unit.local"),
             ]);
-            assert!(is_cross_site(&request), "{site:?}");
+            assert!(is_cross_site(&request, &Scheme::HTTPS), "{site:?}");
         }
     }
 
     #[test]
-    fn origin_is_compared_with_host_without_sec_fetch_site() {
-        for (origin, host) in [
-            ("https://unit.local", "unit.local"),
-            ("https://Unit.Local", "unit.local"),
-            ("http://10.10.41.101:8080", "10.10.41.101:8080"),
-            ("https://unit.local", "unit.local:443"),
-            ("https://unit.local:443", "unit.local"),
-            ("http://unit.local", "unit.local:80"),
-            ("HTTPS://unit.local", "unit.local:443"),
-            ("https://[fe80::1]", "[fe80::1]:443"),
-            ("http://unit.local:443", "unit.local:443"),
+    fn origin_is_compared_with_the_served_scheme_and_host_without_sec_fetch_site() {
+        for (scheme, origin, host) in [
+            (Scheme::HTTPS, "https://unit.local", "unit.local"),
+            (Scheme::HTTPS, "https://Unit.Local", "unit.local"),
+            (Scheme::HTTPS, "HTTPS://unit.local", "unit.local:443"),
+            (Scheme::HTTPS, "https://unit.local", "unit.local:443"),
+            (Scheme::HTTPS, "https://unit.local:443", "unit.local"),
+            (Scheme::HTTPS, "https://unit.local:8443", "unit.local:8443"),
+            (Scheme::HTTPS, "https://[fe80::1]", "[fe80::1]:443"),
+            (Scheme::HTTP, "http://unit.local", "unit.local"),
+            (Scheme::HTTP, "http://unit.local", "unit.local:80"),
+            (
+                Scheme::HTTP,
+                "http://10.10.41.101:8080",
+                "10.10.41.101:8080",
+            ),
+            (Scheme::HTTP, "http://unit.local:443", "unit.local:443"),
         ] {
             let request = headers(&[("origin", origin), ("host", host)]);
-            assert!(!is_cross_site(&request), "{origin} {host}");
+            assert!(
+                !is_cross_site(&request, &scheme),
+                "{scheme} {origin} {host}"
+            );
         }
-        for (origin, host) in [
-            ("https://other.test", "unit.local"),
-            ("https://unit.local:8443", "unit.local"),
-            ("https://unit.local", "unit.local:80"),
-            ("http://unit.local", "unit.local:443"),
-            ("http://unit.local:443", "unit.local"),
-            ("https://unit.local.other.test", "unit.local"),
-            ("null", "unit.local"),
-            ("unit.local", "unit.local"),
+        for (scheme, origin, host) in [
+            (Scheme::HTTPS, "http://unit.local", "unit.local"),
+            (Scheme::HTTPS, "http://unit.local:443", "unit.local:443"),
+            (Scheme::HTTPS, "https://other.test", "unit.local"),
+            (Scheme::HTTPS, "https://unit.local:8443", "unit.local"),
+            (Scheme::HTTPS, "https://unit.local", "unit.local:80"),
+            (Scheme::HTTPS, "https://unit.local.other.test", "unit.local"),
+            (Scheme::HTTPS, "null", "unit.local"),
+            (Scheme::HTTPS, "unit.local", "unit.local"),
+            (Scheme::HTTP, "https://unit.local", "unit.local"),
+            (Scheme::HTTP, "http://unit.local", "unit.local:443"),
+            (Scheme::HTTP, "http://unit.local:443", "unit.local"),
         ] {
             let request = headers(&[("origin", origin), ("host", host)]);
-            assert!(is_cross_site(&request), "{origin} {host}");
+            assert!(is_cross_site(&request, &scheme), "{scheme} {origin} {host}");
         }
-        assert!(is_cross_site(&headers(&[("origin", "https://unit.local")])));
+        let no_host = headers(&[("origin", "https://unit.local")]);
+        assert!(is_cross_site(&no_host, &Scheme::HTTPS));
     }
 }

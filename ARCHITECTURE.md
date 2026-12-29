@@ -303,11 +303,11 @@ Request body of `POST /api/navigation/mode`, `application/json`:
 { "mode": "preview" }
 ```
 
-`mode` is `"preview"` (paths are planned, the robot is not driven) or `"drive"` (the robot is driven to its goal). The route answers `204` with no body, `400` with `{"error": "..."}` when the body is not JSON of that shape or names another mode, in which case nothing is published, or `500` with `{"error": "..."}` when the message could not be published.
+`mode` is `"preview"` (paths are planned, the robot is not driven) or `"drive"` (the robot is driven to its goal). The route answers `204` with no body, `400` with `{"error": "..."}` when the body is not a JSON object whose only member is a `mode` that is one of those two strings, in which case nothing is published, or `500` with `{"error": "..."}` when the message could not be published.
 
 `POST` and `DELETE /api/navigation/stop` take no body; a body sent with `POST` is not read, so a stop is never refused for its form. Each answers `204` with no body, or `500` with `{"error": "..."}` when the message could not be published. The stop stays held until it is released: a client that loses its connection after `POST` leaves the robot stopped.
 
-All three routes answer `403` with `{"error": "..."}`, and publish nothing, to a request a browser makes for a page of another site. A `POST` without a body needs no preflight, so without this a page of any site open in a browser that reaches the unit could hold the stop. A request is refused when its `Sec-Fetch-Site` header is anything other than `same-origin` or `none`, or, without that header, when it has an `Origin` header whose host and port differ from its `Host` header. A request with neither header, as a script or `curl` sends, is served.
+All three routes answer `403` with `{"error": "..."}`, and publish nothing, to a request a browser makes for a page of another site. A `POST` without a body needs no preflight, so without this a page of any site open in a browser that reaches the unit could hold the stop. A request is refused when its `Sec-Fetch-Site` header is anything other than `same-origin` or `none`, or, without that header, when it has an `Origin` header whose scheme is not `https` or whose host and port differ from its `Host` header (port 443 counts as no port). A request with neither header, as a script or `curl` sends, is served.
 
 ## MCAP Management
 

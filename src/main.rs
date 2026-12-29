@@ -12,6 +12,7 @@
 mod ssl;
 
 use axum::extract::State;
+use axum::http::uri::Scheme;
 use axum::http::{HeaderMap, Uri};
 use axum::response::{IntoResponse, Redirect};
 use axum::routing::{get, post};
@@ -314,7 +315,7 @@ fn common_routes(ctx: Arc<ServerContext>) -> Router {
             post(set_goal_handler::<ServerContext>).delete(clear_goal_handler::<ServerContext>),
         )
         // Navigation: mode and operator's stop of the controller
-        .merge(controller::routes::<ServerContext>())
+        .merge(controller::routes::<ServerContext>(Scheme::HTTPS))
         .with_state(ctx)
 }
 

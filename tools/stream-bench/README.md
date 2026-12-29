@@ -94,7 +94,7 @@ The tool opens the page in a Chrome window with an empty profile, chooses Vision
 | `--rate-topics` | Topics whose rates are measured |
 | `--docroot` | Directory of the web UI on the device, if it is not the usual one. It is only read for the version |
 
-`--source`, `--network`, `--browser` and `--model` are names kept with the results. Use the same names in every run that will be compared.
+`--source`, `--network`, `--browser` and `--model` are names kept with the results. Use the same names and the same `--duration` in every run that will be compared.
 
 Start each comparison with a run without a viewer. The targets for websrv's CPU and for the rates are differences from it:
 
@@ -168,9 +168,10 @@ Copy [REPORT-TEMPLATE.md](REPORT-TEMPLATE.md), fill in its first section, and pa
 - **websrv CPU for the first viewer** is the increase over the run with no viewer.
 - **Point cloud for each viewer, after decompression** counts the bytes the page was given. When websrv compresses the topic, fewer crossed the network. The report also gives what the device sent on its busiest interface, for all connections together.
 - **Page main thread** compares the longest decoding of all repeats with 8 ms. Browsers report no task under 50 ms, and drawing is not included, so a short decoding is `not decided`. Record a performance profile in the browser's developer tools to decide it.
+- **Rate of a topic** comes from the stamps of its messages. More than two periods without a message at the start or the end of the run count as missing messages.
 - **Clock uncertainty** is half of the shortest round trip between the page and websrv. A latency closer than that to its target is `not decided`.
 - **The clock offset is biased on a slow network.** The page finds the offset with small messages on the connection that carries the scans, so the answer waits behind scans already on their way, while the question does not. The offset then comes out too low by up to the stated uncertainty, and so do the times of everything on the page: latencies and `Scans behind` look better than they are.
-- **Scans behind** is how many scans before it the page had not yet decoded when websrv received a new one. A period of the LiDAR for which no scan arrived counts as a scan. The report gives the largest number of all repeats, and the range it can have. The low end counts only the scans that arrived, with the page's clock as early as its uncertainty allows. The high end counts every period, with the clock as late. The target is `met` if the high end meets it, `missed` if the low end misses it, and otherwise `not decided`.
+- **Scans behind** is how many scans before it the page had not yet decoded when websrv received a new one. A period of the LiDAR for which no scan arrived counts as a scan. The report gives the largest number of all repeats, and the range it can have. The low end counts only the scans that arrived, with the page's clock as early as its uncertainty allows. The high end counts every period up to the end of the run, with the clock as late. The target is `met` if the high end meets it, `missed` if the low end misses it, and otherwise `not decided`.
 - **Browser memory** compares the median of the last quarter of a long run with that of the first, and allows 10% more.
 - Several windows on one computer share its processor, graphics and network. Compare frame times only between runs with the same number of windows.
 - Replay loads the device itself. Compare replay runs with each other, and take the effect on the robot from live runs.

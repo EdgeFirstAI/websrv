@@ -326,12 +326,18 @@ async def command_run(arguments):
     print(render(results))
 
 
+def survey_taps(arguments):
+    """Returns the connections of the `topics` command. Only topics with point
+    clouds are asked for in the packed form."""
+    taps = []
+    for topic in arguments.topics:
+        packed = arguments.format == "packed" and topic.strip("/") in topics.POINT_CLOUDS
+        taps.append(topics.TopicTap(arguments.url, topic, arguments.compress or packed, packed))
+    return taps
+
+
 async def command_topics(arguments):
-    packed = arguments.format == "packed"
-    taps = [
-        topics.TopicTap(arguments.url, topic, arguments.compress or packed, packed)
-        for topic in arguments.topics
-    ]
+    taps = survey_taps(arguments)
     async with topics.running(taps):
         await asyncio.sleep(1)
         for tap in taps:

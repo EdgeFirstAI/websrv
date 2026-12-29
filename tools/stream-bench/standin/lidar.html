@@ -95,10 +95,14 @@ function onScan(buffer, arrivedMs, socket) {
 }
 
 async function decode(scan, buffer, view, socket) {
-    const points = isPacked(view) ? readPacked(await packedBody(buffer, view), view) : readPlain(buffer, view)
-    scan.decodedMs = nowMs()
+    try {
+        const points = isPacked(view) ? readPacked(await packedBody(buffer, view), view) : readPlain(buffer, view)
+        scan.decodedMs = nowMs()
+        pending = { scan, points }
+    } catch (error) {
+        console.warn('Skipped a scan that cannot be decoded', error)
+    }
     if (isPacked(view)) socket.send(JSON.stringify({ ack: { sec: scan.sec, nanosec: scan.nanosec } }))
-    pending = { scan, points }
 }
 
 function onFrame(at) {

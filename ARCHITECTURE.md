@@ -247,7 +247,7 @@ A cloud is sent as published, and the connection logs the first one, if:
 - it reaches so far that the step does not fit in 32 bits;
 - there is no memory for the packed form.
 
-**Compressed body.** The body is one raw deflate stream (RFC 1951), which a browser undoes with `DecompressionStream('deflate-raw')`. A connection opened with `compress=false` gets it uncompressed. The header is never compressed and says which of the two follows. A packed connection doesn't use permessage-deflate for any message. `--packed-compression-level` sets the deflate level.
+**Compressed body.** The body is one raw deflate stream (RFC 1951), which a browser undoes with `DecompressionStream('deflate-raw')`. A connection opened with `compress=false` gets it uncompressed. The header is never compressed and says which of the two follows. websrv doesn't know a topic's type when a connection opens, so `format=packed` turns permessage-deflate off on every connection that asks for it, also for a topic without point clouds. Ask for it on point cloud topics only. `--packed-compression-level` sets the deflate level.
 
 **Made once.** A cloud is packed when the first connection takes it, and compressed when the first connection that wants it compressed does. Both run on a thread for blocking work, and every other connection sends the same bytes. A cloud that no packed connection takes is never packed. The NEON version of the packing gives the same bytes as the scalar one, which other processors use. The compressor is `miniz_oxide`, called directly; permessage-deflate uses the one that `flate2` was built with. If there is no memory for the compressed form, the cloud goes out with an uncompressed body.
 
@@ -1626,7 +1626,7 @@ Auto-detection is based on the topic name containing `h264`, `jpeg` or `lidar`
 (which covers `lidar/points`, `lidar/clusters` and `fusion/lidar`). Clients
 can also explicitly disable compression with the `?compress=false` query parameter.
 
-Connections with [packed point clouds](#packed-point-clouds) never use it. The bodies of the clouds are compressed instead.
+Connections with [packed point clouds](#packed-point-clouds) never use it, whatever the topic. The bodies of the clouds are compressed instead.
 
 ### Deployment Checklist
 

@@ -114,6 +114,8 @@ HTTPS_PORT=8443 HTTP_PORT=8080 CERT_DIR=/etc/ssl edgefirst-websrv
 
 Run `edgefirst-websrv --help` for full options.
 
+A WebSocket connection to `/api/rt/<topic>?format=packed` gets [packed point clouds](ARCHITECTURE.md#packed-point-clouds) and never uses permessage-deflate, whatever the topic. Ask for it on point cloud topics only: other topics would arrive uncompressed.
+
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) - System design and component overview

@@ -200,12 +200,12 @@ class ScansTest(unittest.TestCase):
             )
             self.assertEqual(found["unconfirmed_range"], [expected, expected])
 
-    def test_a_scan_the_page_could_not_decode_is_confirmed_when_it_arrived(self):
+    def test_a_scan_the_page_could_not_decode_is_confirmed_between_its_arrival_and_the_next(self):
         for undecoded, arrived, expected in (
-            ((100, 200), 30, 1),
-            ((100, 101), 30, 1),
-            ((100, 101), 130, 2),
-            (range(600), 30, 1),
+            ((100, 200), 30, [1, 2]),
+            ((100, 101), 30, [1, 3]),
+            ((100, 101), 130, [2, 3]),
+            (range(600), 30, [1, 600]),
         ):
             scans = [
                 make_scan(START_MS + i * 100, 0, arrived=arrived, decoded=None)
@@ -216,7 +216,30 @@ class ScansTest(unittest.TestCase):
             found = analysis.summarize_scans(
                 make_report(scans, 0), [reading(START_MS, 0, 0)], START_MS + 60_000
             )
-            self.assertEqual(found["unconfirmed_range"], [expected, expected])
+            self.assertEqual(found["unconfirmed_range"], expected)
+
+    def test_scans_the_page_rejects_do_not_hide_the_ones_written_ahead(self):
+        for rejects, expected in (
+            (lambda i: False, [4, 4]),
+            (lambda i: i % 50 == 0, [4, 5]),
+            (lambda i: i % 2 == 0, [2, 5]),
+            (lambda i: True, [1, 300]),
+        ):
+            scans = [
+                make_scan(
+                    START_MS + i * 100,
+                    0,
+                    received=0,
+                    written=2,
+                    arrived=5,
+                    decoded=None if rejects(i) else 355,
+                )
+                for i in range(300)
+            ]
+            found = analysis.summarize_scans(
+                make_report(scans, 0), [reading(START_MS, 0)], START_MS + 30_000
+            )
+            self.assertEqual(found["unconfirmed_range"], expected)
 
     def test_a_confirmation_covers_the_scans_written_before(self):
         decoded = [36, 36, 36, 400, 36, 126, 126, 126]

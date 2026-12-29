@@ -15,6 +15,15 @@ from websockets.exceptions import WebSocketException
 
 RECONNECT_S = 1.0
 PACKED = b"PCPK"
+POINT_CLOUDS = (
+    "fusion/lidar",
+    "fusion/occupancy",
+    "fusion/radar",
+    "lidar/clusters",
+    "lidar/points",
+    "radar/clusters",
+    "radar/targets",
+)
 
 
 def insecure_tls():
@@ -58,7 +67,9 @@ class TopicTap:
     """Receives one topic and keeps the size and stamp of each message.
 
     With `packed`, it asks for packed point clouds and confirms each one.
-    `compress` then says whether their bodies are compressed.
+    `compress` then says whether their bodies are compressed. Use it for topics
+    with point clouds only: websrv compresses no other message on such a
+    connection.
     """
 
     def __init__(self, base_url, topic, compress=False, packed=False):

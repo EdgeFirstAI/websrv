@@ -285,13 +285,17 @@ def rate_rows(results, others):
 
 def main_thread_row(results):
     """Returns the row on the longest decoding: missed over 8 ms, otherwise not
-    decided."""
+    decided. The time of a packed scan includes work off the main thread, so it
+    never decides."""
+    packed = scan_format(results[0]) != "plain"
     longest = highest_of(results, lambda r: worst(r, lambda s: (s["decode_ms"] or {}).get("max")))
     if longest is None:
         verdict = NOT_MEASURED
     else:
-        verdict = MISSED if longest > 8 else UNDECIDED
+        verdict = MISSED if longest > 8 and not packed else UNDECIDED
     measured = "-" if longest is None else f"longest decoding {longest:.1f} ms"
+    if packed and longest is not None:
+        measured += ", with waiting and work off the main thread"
     return "Page main thread", "no point cloud task over 8 ms", measured, verdict
 
 

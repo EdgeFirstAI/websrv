@@ -159,13 +159,16 @@ def scans_unconfirmed(timed, late=0):
     confirmed at the moment it was written, itself included.
 
     A page confirms a scan, and those written before it, when it has decoded it.
-    It also confirms one it could not decode, which counts as confirmed when it
-    arrived. Takes the same `timed` and `late` as `scans_behind`.
+    It also confirms one it could not decode, at a time it doesn't report. With
+    `late` below 0 that is when the scan arrived, otherwise when the next scan
+    was decoded. Takes the same `timed` and `late` as `scans_behind`.
     """
     written = [item["written"] for item in timed]
     confirmed = []
     for item in timed:
-        done = item["arrived"] if item["decoded"] is None else item["decoded"]
+        done = item["decoded"]
+        if done is None:
+            done = item["arrived"] if late < 0 else math.inf
         done += late * item["uncertainty"]
         confirmed.append(max(done, math.nextafter(item["written"], math.inf)))
     return [depth + 1 for depth in queue_depths(written, _first_from(confirmed))]
@@ -213,9 +216,9 @@ def summarize_scans(report, offsets, ended_ms, period=None):
     behind if only the scans that arrived count and the page's clock is as early
     as its uncertainty allows, and if every period of the sensor counts and the
     clock is as late. `unconfirmed_range` holds the largest number of
-    `scans_unconfirmed` with the page's clock as early and as late as that. When
-    the page's record of scans is full, the summary starts at the first scan in
-    it.
+    `scans_unconfirmed` with the page's clock, and the confirmation of scans it
+    could not decode, as early and as late as they can be. When the
+    page's record of scans is full, the summary starts at the first scan in it.
     """
     scans = report.get("scans") or []
     if not scans:

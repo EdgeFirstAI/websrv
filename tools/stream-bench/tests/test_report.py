@@ -267,6 +267,19 @@ class PackedTest(unittest.TestCase):
             self.assertEqual(verdicts(result)[name], expected)
         self.assertNotIn(name, verdicts(make_result(1, "poor", unconfirmed_range=[9, 9])))
 
+    def test_waiting_and_inflating_do_not_count_against_the_main_thread(self):
+        def row(result):
+            groups = report.group([result])
+            rows = report.target_rows([result], groups)
+            return next(row for row in rows if row[0] == "Page main thread")
+
+        slow = {"decode_ms": spread(14)}
+        self.assertEqual(row(make_result(2, **slow))[3], "missed")
+        found = row(make_packed(2, **slow))
+        self.assertEqual(found[3], "not decided")
+        self.assertIn("off the main thread", found[2])
+        self.assertEqual(row(make_packed(2, decode_ms=None))[3], "not measured")
+
     def test_viewers_are_compared_in_the_same_form(self):
         name = "websrv CPU for the second viewer"
         plain = [make_result(0, cpu=2), make_result(1, cpu=30), make_result(2, cpu=60)]
@@ -400,6 +413,19 @@ class PagesTest(unittest.TestCase):
     def test_a_report_without_scans_is_refused(self):
         with self.assertRaisesRegex(stream_bench.PageError, "no scans"):
             self.check(scans=())
+
+
+class SurveyTest(unittest.TestCase):
+    def test_only_point_cloud_topics_are_asked_for_packed(self):
+        command = ["topics", "--url", "http://localhost", "/fusion/lidar/", "costmap/costmap"]
+        for options, expected in (
+            ([], ["compress=false", "compress=false"]),
+            (["--compress"], ["compress=true", "compress=true"]),
+            (["--format", "packed"], ["compress=true&format=packed", "compress=false"]),
+        ):
+            arguments = stream_bench.parse_arguments([*command, *options])
+            taps = stream_bench.survey_taps(arguments)
+            self.assertEqual([tap.url.split("?")[1] for tap in taps], expected)
 
 
 class MeasureTest(unittest.IsolatedAsyncioTestCase):

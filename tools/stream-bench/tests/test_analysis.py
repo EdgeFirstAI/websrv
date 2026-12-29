@@ -163,6 +163,19 @@ class ScansTest(unittest.TestCase):
         self.assertEqual(summary["scans_behind"]["max"], 7)
         self.assertEqual(summary["scans_behind_range"], [0, 7])
 
+    def test_latencies_and_their_uncertainty_come_together(self):
+        timed = make_scan(START_MS, 0)
+        untimed = {**timed, "receivedNs": None, "writtenNs": None}
+        offsets = [reading(START_MS, 0)]
+        for scan, taken, expected in (
+            (timed, offsets, True),
+            (timed, [], False),
+            (untimed, offsets, False),
+        ):
+            summary = analysis.summarize_scans(make_report([scan], 0), taken, START_MS + 1000)
+            self.assertEqual("latency_ms" in summary, expected)
+            self.assertEqual("clock_uncertainty_ms" in summary, expected)
+
     def test_scans_behind_counts_a_silence_at_the_end(self):
         scans = [make_scan(START_MS + i * 100, 0) for i in range(20)]
         steady = self.summarize(scans, window_ms=2000)

@@ -50,6 +50,8 @@ Check the login and the versions on the device:
 python tools/stream-bench/stream_bench.py versions --ssh torizon@DEVICE
 ```
 
+The tool runs none of the services' programs. It asks systemd for each service's process and program, and gives the start of the program's SHA-256, its size, when it was modified and its path. A service without a running process is `not running`, and one that systemd has no unit for is `not installed`. For a running service it reads the program of the process, if the login may, and otherwise the file that the unit starts. That file can be a newer one than the process runs, so restart a service after replacing its program.
+
 ## Before a run
 
 1. Start the sensors and the whole navigation stack.
@@ -180,7 +182,7 @@ Copy [REPORT-TEMPLATE.md](REPORT-TEMPLATE.md), fill in its first section, and pa
 - Several windows on one computer share its processor, graphics and network. Compare frame times only between runs with the same number of windows.
 - Replay loads the device itself. Compare replay runs with each other, and take the effect on the robot from live runs.
 
-The report starts with warnings when the versions differ between the files, when scans have no timing, when scans seem to arrive before websrv received them, when a page's record of scans was full, when traffic rules were in place, or when a run had no visible window.
+The report starts with warnings when the versions differ between the files, which includes a service that ran in only some of them, when scans have no timing, when scans seem to arrive before websrv received them, when a page's record of scans was full, when traffic rules were in place, or when a run had no visible window.
 
 ## Try it without a device
 

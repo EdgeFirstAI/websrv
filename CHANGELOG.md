@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `POST /api/navigation/goal` sets the navigation planner's goal and `DELETE /api/navigation/goal` clears it. websrv publishes the goal as a CDR `geometry_msgs/PoseStamped` on the Zenoh key `planner/goal_pose`; a pose with an empty `frame_id` stands for no goal. `POST` takes `{"frame_id", "x", "y", "yaw"}` in metres and radians, answers `200` with the published pose, and rejects an invalid body with `400` and `{"error": "..."}`. `DELETE` answers `204`.
+- `POST /api/navigation/mode` switches the navigation controller between its preview mode, in which paths are planned and the robot is not driven, and its drive mode (EDGEAI-3241). The body is `{"mode": "preview"}` or `{"mode": "drive"}`; websrv publishes the mode as a CDR `std_msgs/UInt8` on the Zenoh key `controller/mode` and answers `204`, or `400` with `{"error": "..."}` for another body.
+- `POST /api/navigation/stop` holds the navigation controller's operator stop and `DELETE /api/navigation/stop` releases it (EDGEAI-3241). websrv publishes a CDR `std_msgs/Bool` on the Zenoh key `controller/stop`, `true` for held, and answers `204`. A body sent with `POST` is not read.
+- The mode and stop routes answer `403` to a request a browser makes for a page of another site (a `Sec-Fetch-Site` header other than `same-origin` or `none`, or an `Origin` that is not `https` or differs from `Host`), and publish nothing for it.
 - `GET /api/topics/status` samples the navigation topics from start-up: `costmap/costmap`, `costmap/obstacles`, `costmap/status`, `costmap/timing`, `planner/plan`, `planner/corridor`, `planner/status`, `planner/goal` and `planner/timing`.
 - edgefirst-schemas 4.2 dependency, which encodes the goal message.
 
@@ -20,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- websrv has no authentication on any route, including the navigation goal route added here: anyone who can reach it can change service settings, start and stop services and recordings, and set or clear the planner's goal. Keep a unit on a closed private network. Authentication is tracked in EDGEAI-3229.
+- websrv has no authentication on any route, including the navigation routes added here: anyone who can reach it can change service settings, start and stop services and recordings, set or clear the planner's goal, switch the controller to its drive mode, and hold or release its stop. Keep a unit on a closed private network. Authentication is tracked in EDGEAI-3229.
 
 ## [4.4.1] - 2026-10-21
 

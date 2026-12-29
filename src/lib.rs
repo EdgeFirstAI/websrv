@@ -9,6 +9,8 @@
 pub mod args;
 pub mod auth;
 pub mod config;
+pub mod controller;
+pub mod cross_site;
 pub mod envfile;
 pub mod mcap;
 pub mod mcap_timeline;

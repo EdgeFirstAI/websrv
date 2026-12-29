@@ -5,25 +5,23 @@
 //! publishes through a namespaced Zenoh session and a second session without a
 //! namespace observes the samples on the wire key.
 
+mod common;
+
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::routing::post;
 use axum::Router;
+use common::{Samples, Wire};
 use edgefirst_schemas::geometry_msgs::PoseStamped;
 use edgefirst_websrv::navigation::{
     clear_goal_handler, set_goal_handler, GoalPublisher, GoalResponse, NavigationContext, GOAL_KEY,
     MAX_FRAME_ID_LEN,
 };
-use tokio::net::TcpListener;
-use zenoh::handlers::FifoChannelHandler;
-use zenoh::pubsub::Subscriber;
 use zenoh::sample::Sample;
 
 const GOAL_PATH: &str = "/api/navigation/goal";
 const ENCODING: &str = "application/cdr;geometry_msgs/msg/PoseStamped";
-const RECEIVE_TIMEOUT: Duration = Duration::from_secs(5);
-const QUIET_PERIOD: Duration = Duration::from_millis(300);
 
 struct TestContext {
     goals: GoalPublisher,
@@ -37,90 +35,18 @@ impl NavigationContext for TestContext {
 
 struct Server {
     url: String,
-    goals: Subscriber<FifoChannelHandler<Sample>>,
+    goals: Samples,
     wire_key: String,
-    server_session: zenoh::Session,
-    _observer_session: zenoh::Session,
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("Failed to bind")
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn local_config() -> zenoh::Config {
-    let mut config = zenoh::Config::default();
-    config
-        .insert_json5("scouting/multicast/enabled", "false")
-        .unwrap();
-    config
-}
-
-/// Opens a session without a namespace that listens on a free loopback port,
-/// and returns it with its endpoint.
-async fn open_observer() -> (zenoh::Session, String) {
-    let mut last_error = None;
-    for _ in 0..5 {
-        let endpoint = format!("tcp/127.0.0.1:{}", free_port());
-        let mut config = local_config();
-        config
-            .insert_json5("listen/endpoints", &format!(r#"["{endpoint}"]"#))
-            .unwrap();
-        match zenoh::open(config).await {
-            Ok(session) => return (session, endpoint),
-            Err(e) => last_error = Some(e),
-        }
-    }
-    panic!("Failed to open the observer session: {last_error:?}");
+    wire: Wire,
 }
 
 /// Starts the goal routes on a session with a unique namespace, and an
 /// observer session without a namespace that is subscribed to the goal's
 /// wire key before this returns.
 async fn start_server() -> Server {
-    let namespace = format!("test-{}", uuid::Uuid::new_v4().simple());
-    let (observer_session, endpoint) = open_observer().await;
-
-    let mut server_config = local_config();
-    server_config
-        .insert_json5("namespace", &format!(r#""{namespace}""#))
-        .unwrap();
-    server_config
-        .insert_json5("connect/endpoints", &format!(r#"["{endpoint}"]"#))
-        .unwrap();
-    let server_session = zenoh::open(server_config)
-        .await
-        .expect("Failed to open the server session");
-
-    let wire_key = format!("{namespace}/{GOAL_KEY}");
-    let goals = observer_session
-        .declare_subscriber(&wire_key)
-        .await
-        .expect("Failed to declare the goal subscriber");
-    let probe = observer_session
-        .declare_subscriber(format!("{namespace}/probe"))
-        .await
-        .expect("Failed to declare the probe subscriber");
-    let deadline = tokio::time::Instant::now() + RECEIVE_TIMEOUT;
-    loop {
-        server_session.put("probe", b"x".as_slice()).await.unwrap();
-        if tokio::time::timeout(Duration::from_millis(50), probe.recv_async())
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the observer session never received from the server session"
-        );
-    }
-
+    let (wire, mut subscribers) = common::open_wire(&[GOAL_KEY]).await;
     let ctx = Arc::new(TestContext {
-        goals: GoalPublisher::new(server_session.clone()),
+        goals: GoalPublisher::new(wire.server_session.clone()),
     });
     let app = Router::new()
         .route(
@@ -128,20 +54,13 @@ async fn start_server() -> Server {
             post(set_goal_handler::<TestContext>).delete(clear_goal_handler::<TestContext>),
         )
         .with_state(ctx);
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("Failed to bind");
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let base = common::serve(app).await;
 
     Server {
-        url: format!("http://{addr}{GOAL_PATH}"),
-        goals,
-        wire_key,
-        server_session,
-        _observer_session: observer_session,
+        url: format!("{base}{GOAL_PATH}"),
+        goals: subscribers.remove(0),
+        wire_key: format!("{}/{GOAL_KEY}", wire.namespace),
+        wire,
     }
 }
 
@@ -156,15 +75,11 @@ fn unix_seconds() -> i64 {
 }
 
 async fn next_goal(server: &Server) -> Sample {
-    tokio::time::timeout(RECEIVE_TIMEOUT, server.goals.recv_async())
-        .await
-        .expect("Timed out waiting for a goal sample")
-        .expect("Goal subscriber closed")
+    common::next_sample(&server.goals).await
 }
 
 async fn assert_nothing_published(server: &Server) {
-    let sample = tokio::time::timeout(QUIET_PERIOD, server.goals.recv_async()).await;
-    assert!(sample.is_err(), "unexpected goal sample: {sample:?}");
+    common::assert_nothing_published(&server.goals).await;
 }
 
 fn decode(sample: &Sample) -> PoseStamped<Vec<u8>> {
@@ -358,11 +273,13 @@ async fn a_goal_is_published_after_the_session_has_reused_its_key_expression_ids
     let server = start_server().await;
     for _ in 0..=u32::from(u16::MAX) + 1 {
         let key = server
+            .wire
             .server_session
             .declare_keyexpr("sampled/topic")
             .await
             .expect("Failed to declare the key expression");
         server
+            .wire
             .server_session
             .undeclare(key)
             .await

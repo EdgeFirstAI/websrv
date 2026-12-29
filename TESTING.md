@@ -51,6 +51,7 @@ cargo test --test studio_api_client
 - `ssl_integration.rs` - Certificate generation and validation
 - `studio_api_client.rs` - EdgeFirst Studio API integration
 - `navigation_goal.rs` - Goal route validation and the messages it publishes on Zenoh
+- `controller_routes.rs` - Controller mode and stop routes and the messages they publish on Zenoh
 
 ## Certificate Testing
 

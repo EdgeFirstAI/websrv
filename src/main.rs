@@ -12,6 +12,7 @@
 mod ssl;
 
 use axum::extract::State;
+use axum::http::uri::Scheme;
 use axum::http::{HeaderMap, Uri};
 use axum::response::{IntoResponse, Redirect};
 use axum::routing::{get, post};
@@ -28,6 +29,7 @@ use edgefirst_websrv::{
     args::{Args, WebUISettings},
     auth::{auth_login, auth_logout, auth_status, AuthContext},
     config::{get_config, init_config_dir, read_storage_directory, set_config},
+    controller::{self, ControllerContext, ControllerPublisher},
     mcap::{list_mcap_files, mcap_downloader, McapContext},
     navigation::{clear_goal_handler, set_goal_handler, GoalPublisher, NavigationContext},
     recording::{
@@ -68,6 +70,7 @@ pub struct ServerContext {
     pub process: Mutex<Option<std::process::Child>>,
     pub topic_liveness: Arc<TopicLiveness>,
     pub goal_publisher: GoalPublisher,
+    pub controller_publisher: ControllerPublisher,
 }
 
 impl AuthContext for ServerContext {
@@ -145,6 +148,12 @@ impl TopicStatusContext for ServerContext {
 impl NavigationContext for ServerContext {
     fn goal_publisher(&self) -> &GoalPublisher {
         &self.goal_publisher
+    }
+}
+
+impl ControllerContext for ServerContext {
+    fn controller_publisher(&self) -> &ControllerPublisher {
+        &self.controller_publisher
     }
 }
 
@@ -305,6 +314,8 @@ fn common_routes(ctx: Arc<ServerContext>) -> Router {
             "/api/navigation/goal",
             post(set_goal_handler::<ServerContext>).delete(clear_goal_handler::<ServerContext>),
         )
+        // Navigation: mode and operator's stop of the controller
+        .merge(controller::routes::<ServerContext>(Scheme::HTTPS))
         .with_state(ctx)
 }
 
@@ -432,6 +443,7 @@ async fn main() -> anyhow::Result<()> {
     let topic_sampler = topic_liveness.spawn(zenoh_session.clone(), shutdown_coordinator.token());
 
     let goal_publisher = GoalPublisher::new(zenoh_session.clone());
+    let controller_publisher = ControllerPublisher::new(zenoh_session.clone());
 
     // Build server context
     let ctx = Arc::new(ServerContext {
@@ -444,6 +456,7 @@ async fn main() -> anyhow::Result<()> {
         process: Mutex::new(None),
         topic_liveness,
         goal_publisher,
+        controller_publisher,
     });
 
     // Build TLS config from PEM bytes.

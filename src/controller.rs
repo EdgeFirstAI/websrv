@@ -197,10 +197,12 @@ impl ControllerPublisher {
     }
 }
 
-/// Runs `work` on a blocking thread once all work given to `turn` earlier
-/// has finished or was dropped before it started. Work that has started
-/// finishes when the returned future is dropped; work that has not started
-/// by then is not run.
+/// Runs `work` on a blocking thread in its turn: once all work given to
+/// `turn` earlier has run or was dropped while it waited for its turn.
+/// Dropping the returned future while `work` waits for its turn leaves it
+/// not run. Work whose turn has come is run and keeps the turn until it
+/// returns, whether it is running or waits for a blocking thread, and
+/// whether or not the returned future is dropped.
 async fn in_turn<R: Send + 'static>(
     turn: &Arc<Mutex<()>>,
     work: impl FnOnce() -> R + Send + 'static,
@@ -285,6 +287,7 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::mpsc;
+    use std::time::Duration;
 
     type Turn = Pin<Box<dyn Future<Output = Result<(), JoinError>>>>;
 
@@ -329,6 +332,44 @@ mod tests {
         second.await.unwrap();
         third.await.unwrap();
         assert_eq!(entries.try_iter().collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn work_given_up_on_while_it_waits_for_a_thread_keeps_its_turn() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .max_blocking_threads(2)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let turn = Arc::new(Mutex::new(()));
+            let (log, entries) = mpsc::channel();
+            let (busy, is_busy) = mpsc::channel();
+            let (free, may_free) = mpsc::channel::<()>();
+            let may_free = Arc::new(std::sync::Mutex::new(may_free));
+            for _ in 0..2 {
+                let busy = busy.clone();
+                let may_free = Arc::clone(&may_free);
+                tokio::task::spawn_blocking(move || {
+                    busy.send(()).unwrap();
+                    may_free.lock().unwrap().recv().unwrap();
+                });
+                is_busy.recv().unwrap();
+            }
+            let (mut first, has_started, finish) = stalled(&turn, &log, 1);
+            let mut second = logged(&turn, &log, 2);
+            assert!(futures::poll!(&mut first).is_pending());
+            assert!(futures::poll!(&mut second).is_pending());
+            drop(first);
+            free.send(()).unwrap();
+            free.send(()).unwrap();
+            has_started.recv().unwrap();
+            let early = tokio::time::timeout(Duration::from_millis(100), &mut second).await;
+            assert!(early.is_err());
+            finish.send(()).unwrap();
+            second.await.unwrap();
+            assert_eq!(entries.try_iter().collect::<Vec<_>>(), [1, 2]);
+        });
     }
 
     #[tokio::test(flavor = "multi_thread")]

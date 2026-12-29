@@ -1170,14 +1170,14 @@ graph LR
 
 ### Requests From Other Sites
 
-websrv sends no CORS headers, so a browser already keeps a page of another site from reading its responses and from sending any request that needs a preflight, such as one with a JSON body or the `DELETE` method. A `POST` with no body, or with a form or plain-text body, needs no preflight: without a check, a page of any site open in a browser that reaches the unit could start or stop a recording or hold the navigation controller's stop.
+websrv sends no CORS headers, so a browser already keeps a page of another site from reading its responses and from sending any request that needs a preflight, such as one with a JSON body or the `DELETE` method. A `POST` with no body, or with a form or plain-text body, needs no preflight: without a check, a page of any site open in a browser that reaches the unit could start or stop a recording or hold the navigation controller's stop. A WebSocket connection is not held to the same-origin policy at all: such a page could open `/api/rt/<topic>` and read the camera video and every other stream.
 
-Every request whose method is not `GET`, `HEAD` or `OPTIONS` therefore passes `cross_site::refuse_cross_site_writes` before its handler, on every route and on the static file fallback, in system and user mode. It answers `403` with `{"error": "..."}`, and the handler does not run, when:
+Every request whose method is not `GET`, `HEAD` or `OPTIONS`, and every request with an `Upgrade` header that lists `websocket`, therefore passes `cross_site::refuse_cross_site` before its handler, on every route and on the static file fallback, in system and user mode. It answers `403` with `{"error": "..."}`, and the handler does not run, when:
 
 - the request has a `Sec-Fetch-Site` header with any value other than `same-origin` or `none`; or
 - it has no `Sec-Fetch-Site` header and has an `Origin` header whose host and port differ from its `Host` header, or no `Host` header.
 
-A request with neither header, as `curl`, a script or another service sends, is served, and so is every `GET`, including WebSocket upgrades. This is not authentication: it stops a browser being used against a unit by a page the user did not mean to give that power, and nothing else.
+A request with neither header, as `curl`, a script or another service sends, is served, and so is every `GET` that is not a WebSocket upgrade. This is not authentication: it stops a browser being used against a unit by a page the user did not mean to give that power, and nothing else.
 
 ## Deployment Modes
 

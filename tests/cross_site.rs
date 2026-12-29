@@ -118,3 +118,44 @@ async fn writes_from_a_page_of_the_server_and_from_other_clients_are_served() {
     }
     assert_eq!(calls.load(Ordering::SeqCst), 15);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_upgrades_from_a_page_of_another_site_are_refused() {
+    let (base, calls) = start_server().await;
+    let client = reqwest::Client::new();
+    for (name, value) in CROSS_SITE {
+        for upgrade in ["websocket", "WebSocket"] {
+            let response = client
+                .get(format!("{base}/api/thing"))
+                .header("connection", "Upgrade")
+                .header("upgrade", upgrade)
+                .header(name, value)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 403, "{upgrade} {name}: {value}");
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_upgrades_from_a_page_of_the_server_and_from_other_clients_reach_their_handler() {
+    let (base, calls) = start_server().await;
+    let client = reqwest::Client::new();
+    for headers in [
+        vec![],
+        vec![("sec-fetch-site", "same-origin")],
+        vec![("origin", base.as_str())],
+    ] {
+        let mut request = client
+            .get(format!("{base}/api/thing"))
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket");
+        for (name, value) in &headers {
+            request = request.header(*name, *value);
+        }
+        assert_eq!(request.send().await.unwrap().status(), 204, "{headers:?}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}

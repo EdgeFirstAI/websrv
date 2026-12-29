@@ -349,7 +349,8 @@ fn user_routes(ctx: Arc<ServerContext>) -> Router {
 }
 
 /// Assemble the full router for system or user mode, with ServeDir fallback.
-/// State-changing requests from pages of other sites are refused.
+/// State-changing requests and WebSocket upgrades from pages of other sites
+/// are refused.
 fn build_router(ctx: Arc<ServerContext>, is_system: bool) -> Router {
     let docroot = ctx.args.docroot.clone();
 

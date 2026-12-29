@@ -1,11 +1,11 @@
 // Copyright 2026 Au-Zone Technologies Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Refusal of state-changing requests a browser makes for a page of another
-//! site.
+//! Refusal of state-changing requests and WebSocket upgrades a browser makes
+//! for a page of another site.
 
 use axum::extract::Request;
-use axum::http::header::{HOST, ORIGIN};
+use axum::http::header::{HOST, ORIGIN, UPGRADE};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -58,11 +58,24 @@ pub fn is_write(method: &Method) -> bool {
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
-/// Middleware that answers `403` with `{"error": "..."}` to a request whose
-/// method [`is_write`] and for which [`is_cross_site`] holds, and passes any
-/// other request on.
-pub async fn refuse_cross_site_writes(request: Request, next: Next) -> Response {
-    if is_write(request.method()) && is_cross_site(request.headers()) {
+/// Whether `headers` ask for an upgrade to the WebSocket protocol: an
+/// `Upgrade` header that lists `websocket`, in any case.
+pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers.get_all(UPGRADE).iter().any(|upgrade| {
+        upgrade.to_str().is_ok_and(|upgrade| {
+            upgrade
+                .split(',')
+                .any(|protocol| protocol.trim().eq_ignore_ascii_case("websocket"))
+        })
+    })
+}
+
+/// Middleware that answers `403` with `{"error": "..."}` to a request for
+/// which [`is_cross_site`] holds and whose method [`is_write`] or which
+/// [`is_websocket_upgrade`], and passes any other request on.
+pub async fn refuse_cross_site(request: Request, next: Next) -> Response {
+    let guarded = is_write(request.method()) || is_websocket_upgrade(request.headers());
+    if guarded && is_cross_site(request.headers()) {
         let error = "requests from a page of another site are refused";
         return (
             StatusCode::FORBIDDEN,
@@ -73,10 +86,10 @@ pub async fn refuse_cross_site_writes(request: Request, next: Next) -> Response 
     next.run(request).await
 }
 
-/// Puts [`refuse_cross_site_writes`] in front of every route of `router` and
-/// of its fallback.
+/// Puts [`refuse_cross_site`] in front of every route of `router` and of its
+/// fallback.
 pub fn guard(router: Router) -> Router {
-    router.layer(middleware::from_fn(refuse_cross_site_writes))
+    router.layer(middleware::from_fn(refuse_cross_site))
 }
 
 #[cfg(test)]
@@ -107,6 +120,26 @@ mod tests {
         ] {
             assert!(is_write(&method), "{method}");
         }
+    }
+
+    #[test]
+    fn an_upgrade_header_naming_websocket_is_a_websocket_upgrade() {
+        for upgrade in ["websocket", "WebSocket", "h2c, websocket", " websocket "] {
+            assert!(
+                is_websocket_upgrade(&headers(&[("upgrade", upgrade)])),
+                "{upgrade:?}"
+            );
+        }
+        for upgrade in ["h2c", "", "websockets", "web socket"] {
+            assert!(
+                !is_websocket_upgrade(&headers(&[("upgrade", upgrade)])),
+                "{upgrade:?}"
+            );
+        }
+        assert!(!is_websocket_upgrade(&headers(&[(
+            "connection",
+            "upgrade"
+        )])));
     }
 
     #[test]

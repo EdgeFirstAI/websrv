@@ -297,3 +297,30 @@ async fn a_topic_that_is_not_a_cloud_gets_a_pong_and_no_timing() {
     connection.send_text(r#"{"ping":7.25}"#).await;
     assert_eq!(connection.next_json().await["pong"], 7.25);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_text_message_over_256_bytes_gets_no_answer() {
+    let mut connection = Connection::open("test/scan/?timing=true").await;
+    let ping = |length: usize| format!("{:<length$}", r#"{"ping":3}"#);
+    connection.send_text(&ping(257)).await;
+    connection.assert_quiet().await;
+    connection.send_text(&ping(256)).await;
+    assert_eq!(connection.next_json().await["pong"], 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_most_four_pings_a_second_are_answered() {
+    let mut connection = Connection::open("test/scan/?timing=true").await;
+    for value in 0..20 {
+        connection
+            .send_text(&format!(r#"{{"ping":{value}}}"#))
+            .await;
+    }
+    for value in 0..4 {
+        assert_eq!(connection.next_json().await["pong"], value);
+    }
+    connection.assert_quiet().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    connection.send_text(r#"{"ping":20}"#).await;
+    assert_eq!(connection.next_json().await["pong"], 20);
+}

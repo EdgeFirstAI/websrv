@@ -16,9 +16,9 @@ use futures::{Sink, SinkExt, StreamExt};
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -38,6 +38,15 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Interval between server-initiated WebSocket ping frames.
 /// Detects dead connections when no data is flowing.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Longest text message from a client that is read, in bytes.
+const MAX_CLIENT_TEXT: usize = 256;
+
+/// Most pings answered on a connection within [`PONG_WINDOW`].
+const MAX_PONGS: usize = 4;
+
+/// Length of time over which [`MAX_PONGS`] applies.
+const PONG_WINDOW: Duration = Duration::from_secs(1);
 
 /// Schema named in the Zenoh encoding of a point cloud.
 const POINT_CLOUD_SCHEMA: &str = "sensor_msgs/msg/PointCloud2";
@@ -107,9 +116,13 @@ fn timing_message(stamp: Time, received_ns: u64, written_ns: u64) -> String {
     serde_json::to_string(&message).expect("a struct of integers serializes")
 }
 
-/// Returns the answer to `text`, or `None` if it is not an object with a
-/// number as its only member, `ping`.
+/// Returns the answer to `text`, or `None` if it is longer than
+/// [`MAX_CLIENT_TEXT`] or is not an object with a number as its only member,
+/// `ping`.
 fn answer_ping(text: &[u8], device_ns: u64) -> Option<String> {
+    if text.len() > MAX_CLIENT_TEXT {
+        return None;
+    }
     let message: HashMap<String, &RawValue> = serde_json::from_slice(text).ok()?;
     let ping = message.get("ping").filter(|_| message.len() == 1)?;
     if !ping
@@ -123,6 +136,27 @@ fn answer_ping(text: &[u8], device_ns: u64) -> Option<String> {
         device_ns,
     })
     .ok()
+}
+
+/// When the last pongs of a connection were sent.
+#[derive(Default)]
+struct PongLimit {
+    sent: VecDeque<Instant>,
+}
+
+impl PongLimit {
+    /// Returns whether another pong may be sent at `now`.
+    fn allows(&self, now: Instant) -> bool {
+        self.sent.len() < MAX_PONGS || now.duration_since(self.sent[0]) >= PONG_WINDOW
+    }
+
+    /// Records a pong sent at `now`.
+    fn record(&mut self, now: Instant) {
+        if self.sent.len() == MAX_PONGS {
+            self.sent.pop_front();
+        }
+        self.sent.push_back(now);
+    }
 }
 
 /// Returns the `header.stamp` of `sample` if it is a point cloud.
@@ -372,7 +406,8 @@ where
 ///
 /// With `?timing=true`, each point cloud is followed by a text message with
 /// its stamp and the times it was received and written, and a `ping` text
-/// message is answered with a `pong` that carries the device's time.
+/// message is answered with a `pong` that carries the device's time. Text
+/// over 256 bytes is ignored, and so are pings beyond four a second.
 pub async fn websocket_handler<T: WebSocketContext>(
     ws: IncomingUpgrade,
     State(ctx): State<Arc<T>>,
@@ -444,6 +479,7 @@ pub async fn websocket_handler<T: WebSocketContext>(
         let (mut sink, mut stream) = ws.split();
         let mut ping_interval = tokio::time::interval(PING_INTERVAL);
         ping_interval.tick().await; // consume immediate first tick
+        let mut pong_limit = PongLimit::default();
 
         loop {
             tokio::select! {
@@ -482,7 +518,12 @@ pub async fn websocket_handler<T: WebSocketContext>(
                             break;
                         }
                         Some(frame) if timing && frame.opcode() == OpCode::Text => {
+                            let now = Instant::now();
+                            if !pong_limit.allows(now) {
+                                continue;
+                            }
                             if let Some(pong) = answer_ping(frame.payload(), realtime_ns()) {
+                                pong_limit.record(now);
                                 if !send_frame(&mut sink, Frame::text(pong)).await { break; }
                             }
                         }

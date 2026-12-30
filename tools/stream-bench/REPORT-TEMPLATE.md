@@ -59,7 +59,7 @@ Two viewers, on wired or good 5 GHz Wi-Fi, with the full navigation stack runnin
 | websrv CPU | At most 25% of one core for the first viewer and less than in the baseline, and 10% more for the second | | |
 | Effect on the robot | Odometry, costmap, planner and controller rates within 2% of those with no viewer | | |
 | Page main thread | No task over 8 ms from point cloud work | | |
-| Browser memory | Steady over 30 minutes, one viewer | | |
+| Browser memory, all processes of Chrome | Steady over 30 minutes, one viewer | | |
 | Poor network, one viewer | Never more than two scans behind, and at least half of them shown | | |
 
 Four viewers have no target.

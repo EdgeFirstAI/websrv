@@ -9,6 +9,7 @@ MET = "met"
 MISSED = "missed"
 UNDECIDED = "not decided"
 NOT_MEASURED = "not measured"
+INFORMATION = "for information"
 
 GOOD_NETWORKS = ("wired", "wifi")
 WEBSRV = "edgefirst-websr"
@@ -284,18 +285,19 @@ def rate_rows(results, others):
 
 
 def main_thread_row(results):
-    """Returns the row on the longest decoding: missed over 8 ms, otherwise not
-    decided. The time of a packed scan includes work off the main thread, so it
-    never decides."""
-    packed = scan_format(results[0]) != "plain"
+    """Returns the row on the longest decoding. It is never decided: a page does
+    not report which thread decodes, and the time of a packed scan includes work
+    off the main thread."""
     longest = highest_of(results, lambda r: worst(r, lambda s: (s["decode_ms"] or {}).get("max")))
     if longest is None:
-        verdict = NOT_MEASURED
+        measured, verdict = "-", NOT_MEASURED
     else:
-        verdict = MISSED if longest > 8 and not packed else UNDECIDED
-    measured = "-" if longest is None else f"longest decoding {longest:.1f} ms"
-    if packed and longest is not None:
-        measured += ", with waiting and work off the main thread"
+        reason = (
+            "the page does not report which thread decoded"
+            if scan_format(results[0]) == "plain"
+            else "with waiting and work off the main thread"
+        )
+        measured, verdict = f"longest decoding {longest:.1f} ms, {reason}", UNDECIDED
     return "Page main thread", "no point cloud task over 8 ms", measured, verdict
 
 
@@ -313,16 +315,39 @@ def bandwidth_row(results):
     )
 
 
-def memory_row(results):
-    memories = [viewer["summary"]["memory"] for result in results for viewer in result["viewers"]]
-    growth = [memory["last_mb"] / memory["first_mb"] - 1 for memory in memories if memory]
-    value = max(growth) if growth else None
-    return (
-        "Browser memory, last quarter against first",
-        f"at most {100 * MEMORY_GROWTH:.0f}% more",
-        "-" if value is None else f"{100 * value:+.1f}%",
-        judge(value, MEMORY_GROWTH),
-    )
+def memory_rows(results):
+    """Returns the rows on the growth of the browser's memory. The processes
+    decide if they were measured for every viewer, and otherwise the page's
+    heap."""
+
+    def growth(name):
+        summaries = [viewer["summary"] for result in results for viewer in result["viewers"]]
+        found = [memory for summary in summaries if (memory := summary.get(name))]
+        values = [memory["last_mb"] / memory["first_mb"] - 1 for memory in found]
+        return max(values, default=None), len(values) == len(summaries)
+
+    def text(value):
+        return "-" if value is None else f"{100 * value:+.1f}%"
+
+    target = f"at most {100 * MEMORY_GROWTH:.0f}% more"
+    (processes, complete), (heap, _) = growth("process_memory"), growth("memory")
+    if not complete:
+        processes = None
+    decides = processes is None
+    return [
+        (
+            "Memory of the viewer's Chrome processes, last quarter against first",
+            target,
+            text(processes),
+            judge(processes, MEMORY_GROWTH),
+        ),
+        (
+            "Page's own heap, without workers, last quarter against first",
+            target if decides else "-",
+            text(heap),
+            judge(heap, MEMORY_GROWTH) if decides else INFORMATION,
+        ),
+    ]
 
 
 def unconfirmed_row(results):
@@ -382,7 +407,7 @@ def target_rows(results, groups, baseline=None):
     if config["viewers"] == 1 and config["network"] == "poor":
         rows += poor_network_rows(results)
     if config["viewers"] == 1 and config["duration_s"] >= LONG_RUN_MIN * 60:
-        rows.append(memory_row(results))
+        rows += memory_rows(results)
     if config["viewers"] and scan_format(results[0]) != "plain":
         rows.append(unconfirmed_row(results))
     return rows
@@ -532,7 +557,11 @@ def measurement_rows(results):
         ("Tasks over 50 ms", range_text(results, page(lambda s: s["long_tasks"]["count"]), 0)),
         ("Longest task, ms", range_text(results, page(lambda s: s["long_tasks"]["max_ms"]))),
         (
-            "Browser memory at the end, MB",
+            "Memory of a viewer's Chrome processes at the end, MB",
+            range_text(results, page(lambda s: (s.get("process_memory") or {}).get("last_mb"))),
+        ),
+        (
+            "Page's own heap at the end, without workers, MB",
             range_text(results, page(lambda s: (s["memory"] or {}).get("last_mb"))),
         ),
     ]

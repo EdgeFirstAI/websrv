@@ -292,8 +292,8 @@ def summarize_scans(report, offsets, ended_ms, period=None):
 
 
 def summarize_memory(samples):
-    """Returns the medians of the first and the last quarter of the page's
-    memory readings, and the slope of the line that fits them best."""
+    """Returns the medians of the first and the last quarter of the memory
+    readings `samples`, and the slope of the line that fits them best."""
     if len(samples) < 4:
         return None
     used = [sample["usedBytes"] / 1e6 for sample in samples]
@@ -308,9 +308,9 @@ def summarize_memory(samples):
     }
 
 
-def summarize_page(report, offsets, ended_ms, period=None):
+def summarize_page(report, offsets, ended_ms, period=None, processes=()):
     """Summarizes everything in a page's report. Takes the same as
-    `summarize_scans`."""
+    `summarize_scans`, and the memory readings of the browser's processes."""
     window_s = (ended_ms - report["startedMs"]) / 1000
     frames = report["frames"]
     durations = [task["durationMs"] for task in report["longTasks"]]
@@ -327,6 +327,7 @@ def summarize_page(report, offsets, ended_ms, period=None):
             "max_ms": max(durations, default=0),
         },
         "memory": summarize_memory(report["memory"]),
+        "process_memory": summarize_memory(processes),
     }
 
 

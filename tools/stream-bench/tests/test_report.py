@@ -146,11 +146,6 @@ class TargetsTest(unittest.TestCase):
         self.assertEqual(found["websrv CPU for the second viewer"], "met")
         self.assertEqual(found["Rate of `odometry`"], "met")
 
-    def test_long_decoding_misses_the_main_thread_target(self):
-        self.assertEqual(
-            verdicts(make_result(2, decode_ms=spread(9)))["Page main thread"], "missed"
-        )
-
     def test_poor_network(self):
         behind = {"scans_behind": spread(3), "scans_behind_range": [3, 4]}
         found = verdicts(make_result(1, "poor", drawn=700, **behind))
@@ -175,8 +170,6 @@ class TargetsTest(unittest.TestCase):
             for i, n in enumerate((1, 2, 40))
         ]
         self.assertEqual(verdicts(*behind)["Scans behind, at most"], "missed")
-        tasks = [make_result(2, repeat=i, decode_ms=spread(n)) for i, n in enumerate((3, 4, 60))]
-        self.assertEqual(verdicts(*tasks)["Page main thread"], "missed")
 
     def test_scans_that_websrv_skipped_miss_the_target(self):
         def row(viewers=2, topic="fusion/lidar", least=90, most=100, **scans):
@@ -220,7 +213,10 @@ class TargetsTest(unittest.TestCase):
     def test_memory_needs_a_long_run(self):
         self.assertEqual(verdicts(make_result(1)), {})
         found = verdicts(make_result(1, duration=1800))
-        self.assertEqual(found, {"Browser memory, last quarter against first": "met"})
+        self.assertEqual(
+            {name.split(",")[0]: verdict for name, verdict in found.items()},
+            {"Memory of the viewer's Chrome processes": "not measured", "Page's own heap": "met"},
+        )
 
     def test_four_viewers_have_no_target(self):
         self.assertEqual(verdicts(make_result(4)), {})
@@ -274,11 +270,23 @@ class PackedTest(unittest.TestCase):
             return next(row for row in rows if row[0] == "Page main thread")
 
         slow = {"decode_ms": spread(14)}
-        self.assertEqual(row(make_result(2, **slow))[3], "missed")
         found = row(make_packed(2, **slow))
         self.assertEqual(found[3], "not decided")
         self.assertIn("off the main thread", found[2])
         self.assertEqual(row(make_packed(2, decode_ms=None))[3], "not measured")
+
+    def test_a_plain_scan_does_not_decide_the_main_thread(self):
+        def row(result):
+            rows = report.target_rows([result], report.group([result]))
+            return next(row for row in rows if row[0] == "Page main thread")
+
+        for page in ("lidar", "navigation"):
+            result = make_result(2, decode_ms=spread(14))
+            result["config"]["page"] = page
+            found = row(result)
+            self.assertEqual(found[3], "not decided")
+            self.assertIn("longest decoding 14.0 ms", found[2])
+            self.assertIn("does not report which thread", found[2])
 
     def test_viewers_are_compared_in_the_same_form(self):
         name = "websrv CPU for the second viewer"
@@ -372,7 +380,7 @@ class RenderTest(unittest.TestCase):
 
 
 class PagesTest(unittest.TestCase):
-    PAGE = {"topic": "fusion/lidar", "scans": True}
+    PAGE = {"topic": "fusion/lidar"}
 
     def check(self, topic="fusion/lidar", started=5.0, scans=({},), version=1):
         page_report = {
@@ -413,6 +421,81 @@ class PagesTest(unittest.TestCase):
     def test_a_report_without_scans_is_refused(self):
         with self.assertRaisesRegex(stream_bench.PageError, "no scans"):
             self.check(scans=())
+
+
+class BrowserMemoryTest(unittest.TestCase):
+    PROCESSES = "Memory of the viewer's Chrome processes, last quarter against first"
+    HEAP = "Page's own heap, without workers, last quarter against first"
+
+    def result(self, *processes, heap=105):
+        result = make_result(1, duration=1800)
+        viewer = result["viewers"][0]["summary"]
+        viewer["memory"] = {"first_mb": 100, "last_mb": heap}
+        result["viewers"] = [
+            {"summary": {**viewer, **({"process_memory": found} if found else {})}, "report": {}}
+            for found in processes
+        ]
+        return result
+
+    def rows(self, *results):
+        return {row[0]: row for row in report.memory_rows(results)}
+
+    def test_the_processes_decide_when_they_were_measured(self):
+        grown = {"first_mb": 500, "last_mb": 700}
+        rows = self.rows(self.result(grown))
+        self.assertEqual(rows[self.PROCESSES][2:], ("+40.0%", "missed"))
+        self.assertEqual(rows[self.HEAP][1:], ("-", "+5.0%", "for information"))
+        steady = {"first_mb": 500, "last_mb": 510}
+        rows = self.rows(self.result(steady, heap=300))
+        self.assertEqual(rows[self.PROCESSES][3], "met")
+        self.assertEqual(rows[self.HEAP][3], "for information")
+
+    def test_the_heap_decides_when_the_processes_were_not_measured(self):
+        steady = {"first_mb": 500, "last_mb": 510}
+        for results in ([self.result(None)], [self.result(steady), self.result(None)]):
+            rows = self.rows(*results)
+            self.assertEqual(rows[self.PROCESSES][2:], ("-", "not measured"))
+            self.assertEqual(rows[self.HEAP][1:], ("at most 10% more", "+5.0%", "met"))
+
+    def test_both_figures_are_named_in_the_tables(self):
+        text = report.render([self.full()])
+        self.assertIn("| Memory of a viewer's Chrome processes at the end, MB | 700.0 |", text)
+        self.assertIn("| Page's own heap at the end, without workers, MB | 105.0 |", text)
+
+    def full(self):
+        result = make_result(1, duration=1800)
+        summary = result["viewers"][0]["summary"]
+        summary["process_memory"] = {"first_mb": 500, "last_mb": 700}
+        return result
+
+
+class PageTest(unittest.TestCase):
+    def arguments(self, *options):
+        return stream_bench.parse_arguments([*CommandTest.RUN, *options])
+
+    def test_parameters_are_joined_to_those_of_the_path(self):
+        for options, expected in (
+            (["--page", "lidar"], "/lidar?timing=true"),
+            (["--page", "lidar", "--format", "packed"], "/lidar?timing=true&format=packed"),
+            (["--page-path", "/a?layout=3d"], "/a?layout=3d&timing=true"),
+            (["--page-path", "/a?x=1&timing=false#b"], "/a?x=1&timing=true#b"),
+            (["--page-path", "/a?format=x", "--format", "packed"], "/a?timing=true&format=packed"),
+            (["--page-path", "/a?"], "/a?timing=true"),
+        ):
+            arguments = self.arguments(*options)
+            arguments.url = "https://device/"
+            address = stream_bench.page_address(arguments, stream_bench.page_for(arguments))
+            self.assertEqual(address, "https://device" + expected)
+
+    def test_the_navigation_page_shows_its_3d_layout_and_needs_scans(self):
+        arguments = self.arguments("--page", "navigation")
+        page = stream_bench.page_for(arguments)
+        self.assertIn("layout=3d", stream_bench.page_address(arguments, page))
+        found = {"version": 1, "topic": "lidar/points", "startedMs": 5, "scans": []}
+        with self.assertRaisesRegex(stream_bench.PageError, "no scans"):
+            stream_bench.check_page(page, found, 5)
+        for topic in ("lidar/points", "fusion/lidar"):
+            stream_bench.check_page(page, {**found, "topic": topic, "scans": [{}]}, 5)
 
 
 class SurveyTest(unittest.TestCase):

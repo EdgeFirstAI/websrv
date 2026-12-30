@@ -30,7 +30,7 @@ CLOSE_S = 6
 PAGES = {
     "none": None,
     "lidar": {"path": "/lidar", "color_mode": "vision_class", "topic": "fusion/lidar"},
-    "navigation": {"path": "/navigation", "color_mode": None, "topic": None},
+    "navigation": {"path": "/navigation?layout=3d", "color_mode": None, "topic": None},
 }
 RATE_TOPICS = ("odometry", "costmap/status", "planner/status", "controller/status")
 
@@ -50,7 +50,8 @@ def parse_arguments(argv=None):
         "--format",
         choices=("plain", "packed"),
         default="plain",
-        help="form in which the page asks for point clouds (default: plain)",
+        help="form in which the LiDAR page is told to ask for point clouds (default: plain); "
+        "the results name the form that the page received",
     )
     run.add_argument("--source", required=True, help="where the data comes from: replay or live")
     run.add_argument("--network", required=True, help="for example wired, wifi or poor")
@@ -142,11 +143,23 @@ def url_port(url):
 
 
 def page_for(arguments):
-    """Returns the path, colour mode and topic of the page to open, or None."""
+    """Returns the path, colour mode and topic of the page to open, or None.
+    A topic of None stands for any."""
     if arguments.page_path:
-        return {"path": arguments.page_path, "color_mode": None, "topic": None, "scans": True}
-    page = PAGES[arguments.page]
-    return page and {**page, "scans": page["topic"] is not None}
+        return {"path": arguments.page_path, "color_mode": None, "topic": None}
+    return PAGES[arguments.page]
+
+
+def page_address(arguments, page):
+    """Returns the address that opens `page` with timing and the form of point
+    clouds asked for. They replace parameters of the same name in its path."""
+    parts = urllib.parse.urlsplit(arguments.url.rstrip("/") + page["path"])
+    added = {"timing": "true"}
+    if arguments.format != "plain":
+        added["format"] = arguments.format
+    kept = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    query = [(name, value) for name, value in kept if name not in added] + list(added.items())
+    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
 
 
 def received_format(reports):
@@ -158,14 +171,14 @@ def received_format(reports):
 
 def check_page(page, report, started_ms):
     """Raises PageError unless `report` is of the known version, covers the
-    topic of `page`, has the scans it needs, and started at `started_ms`."""
+    topic of `page`, has scans, and started at `started_ms`."""
     if report.get("version") != PAGE_REPORT_VERSION:
         raise PageError(f"the page's report has the unknown version {report.get('version')}")
     if page["topic"] and report["topic"] != page["topic"]:
         raise PageError(f"the page showed {report['topic']}, not {page['topic']}")
     if report["startedMs"] != started_ms:
         raise PageError("the page started again during the run")
-    if page["scans"] and not report["scans"]:
+    if not report["scans"]:
         raise PageError("the page received no scans")
 
 
@@ -178,28 +191,45 @@ async def poll_offsets(viewers, offsets):
         await asyncio.sleep(OFFSET_INTERVAL_S)
 
 
+async def poll_memory(viewers, readings, interval_s):
+    """Appends the memory of each viewer's browser to its list until
+    cancelled."""
+    while True:
+        for viewer, taken in zip(viewers, readings):
+            used = await viewer.read_memory()
+            if used is not None:
+                taken.append({"atMs": 1000 * time.monotonic(), "usedBytes": used})
+        await asyncio.sleep(interval_s)
+
+
 async def measure_pages(viewers, taps, device, arguments):
     """Measures for the duration of a run. Returns the device's readings, what
-    each viewer recorded, a summary of each tap's topic, and the start and end
-    of the measurement by the device's clock."""
+    each viewer recorded, the clock offsets and the browser's memory read for
+    each, a summary of each tap's topic, and the start and end of the
+    measurement by the device's clock."""
     offsets = [[] for _ in viewers]
+    memories = [[] for _ in viewers]
     starts = [await viewer.reset() for viewer in viewers]
     for tap in taps:
         tap.reset()
     started = time.monotonic()
     since = asyncio.create_task(device.time_s())
-    poll = asyncio.create_task(poll_offsets(viewers, offsets))
+    polls = [
+        asyncio.create_task(poll_offsets(viewers, offsets)),
+        asyncio.create_task(poll_memory(viewers, memories, arguments.interval)),
+    ]
     readings = asyncio.create_task(
         device.sample(arguments.interval, int(arguments.duration / arguments.interval) + 1)
     )
     try:
         await asyncio.sleep(arguments.duration)
-        if poll.done():
-            await poll
+        for poll in polls:
+            if poll.done():
+                await poll
     finally:
-        poll.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await poll
+        for poll in polls:
+            poll.cancel()
+        await asyncio.gather(*polls, return_exceptions=True)
     for viewer, taken in zip(viewers, offsets):
         if reading := await viewer.read_offset():
             taken.append(reading)
@@ -217,7 +247,7 @@ async def measure_pages(viewers, taps, device, arguments):
     for (report, _), start in zip(pages, starts):
         check_page(page, report, start)
     host, samples = await readings
-    return host, samples, pages, offsets, topic_rows, window
+    return host, samples, pages, offsets, memories, topic_rows, window
 
 
 async def run_once(arguments, device, versions, repeat):
@@ -236,14 +266,11 @@ async def run_once(arguments, device, versions, repeat):
             viewer = Viewer(chrome, profiles, index, arguments.headless)
             viewers.append(await stack.enter_async_context(viewer))
         for viewer in viewers:
-            address = f"{arguments.url.rstrip('/')}{page['path']}?timing=true"
-            if arguments.format != "plain":
-                address += f"&format={arguments.format}"
-            await viewer.open(address, page["scans"], page["color_mode"])
+            await viewer.open(page_address(arguments, page), page["color_mode"])
         browser = await viewers[0].describe() if viewers else None
 
         await asyncio.sleep(arguments.warmup)
-        host, samples, pages, offsets, topic_rows, window = await measure_pages(
+        host, samples, pages, offsets, memories, topic_rows, window = await measure_pages(
             viewers, taps, device, arguments
         )
     if viewers:
@@ -252,8 +279,8 @@ async def run_once(arguments, device, versions, repeat):
 
     period = 1000 / arguments.scan_rate if arguments.scan_rate else None
     summaries = [
-        analysis.summarize_page(report, taken, ended_ms, period)
-        for (report, ended_ms), taken in zip(pages, offsets)
+        analysis.summarize_page(report, taken, ended_ms, period, memory)
+        for (report, ended_ms), taken, memory in zip(pages, offsets, memories)
     ]
     seen = {(scan["sec"], scan["nanosec"]) for report, _ in pages for scan in report["scans"]}
     return {
@@ -288,8 +315,16 @@ async def run_once(arguments, device, versions, repeat):
         "topics": topic_rows,
         "scans_seen": len(seen),
         "viewers": [
-            {"summary": summary, "report": report, "offsets": taken, "endedMs": ended_ms}
-            for summary, (report, ended_ms), taken in zip(summaries, pages, offsets)
+            {
+                "summary": summary,
+                "report": report,
+                "offsets": taken,
+                "processMemory": memory,
+                "endedMs": ended_ms,
+            }
+            for summary, (report, ended_ms), taken, memory in zip(
+                summaries, pages, offsets, memories
+            )
         ],
     }
 

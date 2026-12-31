@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `POST /api/services/status` reads the state of every requested service from one `systemctl show` process, and asks about a service's alternate name (with or without the `edgefirst-` prefix) only when its own name has no unit. It used to start three or four `systemctl` processes per service; a request for ten services now takes about 0.2 s on the device instead of 1.2 s. The reported states are unchanged for service names; a name with a wildcard that matches an enabled unit now reports `enabled` instead of `unknown`.
 - Obstacle point cloud topics (`costmap/obstacles`, `costmap/obstacles/dynamic`, any topic whose name contains `costmap/obstacles`) are served without permessage-deflate, like LiDAR point clouds. Deflate shrank an obstacle cloud by about a third and was most of the compression time spent on a Navigation page's streams.
 
+### Fixed
+
+- Updated Zenoh to 1.10.2, which fixes a deadlock in 1.10.0 and 1.10.1. It could leave websrv running without answering any request when several Zenoh peers connected at the same time, for example at start-up.
+
 ### Security
 
 - Every state-changing request (any method other than `GET`, `HEAD` and `OPTIONS`) and every WebSocket upgrade that a browser makes for a page of another site is answered `403` before its handler runs: a request whose `Sec-Fetch-Site` header is anything other than `same-origin` or `none`, or, without that header, whose `Origin` is not `https` or differs from its `Host`. A page of another site could otherwise send a `POST` that needs no preflight, such as starting or stopping a recording or holding the navigation controller's stop, and could open `/api/rt/<topic>` and read the camera video and the other streams, from a browser that reaches the unit. Requests without those headers, as scripts and `curl` send, and the web UI's own requests are served as before.

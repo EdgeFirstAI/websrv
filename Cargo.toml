@@ -50,7 +50,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tower-http = { version = "0.7", features = ["fs"] }
 uuid = { version = "1.27.0", features = ["v1", "v4", "serde"] }
 yawc = { version = "0.4", features = ["axum"] }
-zenoh = "1.10.1"
+zenoh = "1.10.2"
 rustls = { version = "0.23.45", features = ["aws-lc-rs"] }
 rustls-pemfile = "2.2.0"
 

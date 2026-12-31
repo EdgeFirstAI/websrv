@@ -39,7 +39,7 @@ This software contains the following first-level dependencies:
   * tokio-util 0.7.19 (MIT)
   * tower-http 0.7.1 (MIT)
   * uuid 1.27.0 (Apache-2.0 OR MIT)
-  * zenoh 1.10.1 (EPL-2.0 OR Apache-2.0)
+  * zenoh 1.10.2 (EPL-2.0 OR Apache-2.0)
 
 For complete dependency information and transitive dependencies,
 see the SBOM file: sbom.json

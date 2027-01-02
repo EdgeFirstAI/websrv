@@ -87,24 +87,27 @@ def decoded_share_of_known(result):
 def skipped_scans(result, end):
     """Returns how many scans of the page's topic websrv skipped for the
     connection that missed the most. `end` is `least` or `most`, the ends of
-    the range in which the number lies. Returns None if that is not known."""
+    the range in which the number lies. Returns None if that is not known, or if
+    the tool had a connection of its own to that topic."""
     skipped = result.get("skipped_scans")
     if skipped is None or not viewer_scans(result):
         return None
     topics = {viewer["report"]["topic"] for viewer in result["viewers"]}
+    if topics & {topic.strip("/") for topic in result["topics"]}:
+        return None
     return max(
         (counts[end] for topic in topics for counts in skipped.get(topic, {}).values()), default=0
     )
 
 
-def sent_share(result):
-    """Returns the largest share of the scans it received that websrv can have
-    sent to the viewer it skipped the most scans for, or None."""
+def decoded_share_with_skips(result):
+    """Returns the largest share that the viewer for which websrv skipped the
+    most scans can have decoded of those that arrived or were skipped. Returns
+    None if that is not known, or if a page's record of scans was full."""
     skipped = skipped_scans(result, "least")
-    if skipped is None:
+    if skipped is None or any(scans["record_full"] for scans in viewer_scans(result)):
         return None
-    arrived = max(scans["arrived"] for scans in viewer_scans(result))
-    return arrived / (arrived + skipped)
+    return max(scans["decoded"] / (scans["arrived"] + skipped) for scans in viewer_scans(result))
 
 
 def unconfirmed_scans(result, end):
@@ -143,13 +146,13 @@ def number(value, unit="", digits=1):
 def scans_row(results):
     share = median_of(results, decoded_share)
     known = median_of(results, decoded_share_of_known)
-    sent = median_of(results, sent_share)
+    with_skips = median_of(results, decoded_share_with_skips)
     if share is None:
         verdict = NOT_MEASURED
+    elif known < 0.99 or (with_skips is not None and with_skips < 0.99):
+        verdict = MISSED
     elif share >= 0.99:
         verdict = MET
-    elif known < 0.99 or (sent is not None and sent < 0.99):
-        verdict = MISSED
     else:
         verdict = UNDECIDED
     measured = (

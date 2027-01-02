@@ -206,14 +206,16 @@ async def measure_pages(viewers, taps, device, arguments):
     """Measures for the duration of a run. Returns the device's readings, what
     each viewer recorded, the clock offsets and the browser's memory read for
     each, a summary of each tap's topic, and the start and end of the
-    measurement by the device's clock."""
+    measurement by the device's clock, each as the earliest and the latest time
+    it can be."""
     offsets = [[] for _ in viewers]
     memories = [[] for _ in viewers]
+    before_start, _ = await device.time_s()
     starts = [await viewer.reset() for viewer in viewers]
     for tap in taps:
         tap.reset()
     started = time.monotonic()
-    since = asyncio.create_task(device.time_s())
+    after_start = asyncio.create_task(device.time_s())
     polls = [
         asyncio.create_task(poll_offsets(viewers, offsets)),
         asyncio.create_task(poll_memory(viewers, memories, arguments.interval)),
@@ -241,8 +243,11 @@ async def measure_pages(viewers, taps, device, arguments):
         }
         for tap in taps
     }
-    window = (await since, await device.time_s())
+    before_end, _ = await device.time_s()
     pages = [await viewer.read_report() for viewer in viewers]
+    _, after_end = await device.time_s()
+    _, started_by = await after_start
+    window = (before_start, started_by), (before_end, after_end)
     page = page_for(arguments)
     for (report, _), start in zip(pages, starts):
         check_page(page, report, start)

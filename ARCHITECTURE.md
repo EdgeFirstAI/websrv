@@ -195,6 +195,8 @@ sequenceDiagram
 
 **End of the subscriber.** The relay's task holds the only lasting reference to the sending side. When it ends (declare failure, receive error, shutdown), each connection sends what it still has queued, then the waiting clouds and a Close frame (1001), and the client reconnects to a new relay. A client has 5 s from the end of the subscriber to take all of it. A packed cloud that waits for a confirmation is sent if the confirmation comes within that time.
 
+**Shutdown of websrv.** Each connection is closed in the same way, but without waiting for a confirmation: a packed cloud that waits for one is dropped. The process doesn't wait for its connections before it exits, so a client that is slow to take its last messages may see the connection end without a Close frame.
+
 In `serve_viewer`, the loop of a connection, the queue, the waiting clouds (`WaitingScans`), client messages and pings are separate branches of one `select!`. The loop writes one message at a time, so a write that takes long holds up all four.
 
 ### Zenoh Integration

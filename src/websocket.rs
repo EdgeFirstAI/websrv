@@ -425,6 +425,7 @@ impl Relay {
             },
             timing,
             packed: None,
+            shutdown: CancellationToken::new(),
         }
     }
 
@@ -527,6 +528,8 @@ struct Viewer {
     timing: Option<TimedViewer>,
     /// Set if the connection gets point clouds in their packed form.
     packed: Option<PackedBody>,
+    /// Cancelled when websrv shuts down.
+    shutdown: CancellationToken,
 }
 
 /// A connection's position in the point clouds of one Zenoh key.
@@ -1084,7 +1087,8 @@ where
 
 /// Does the work of [`serve_viewer`] without the limit on the time to close.
 /// Once the subscriber has ended and the queue is empty, it writes the waiting
-/// clouds as the client confirms earlier ones, and then a close frame.
+/// clouds as the client confirms earlier ones, and then a close frame. When
+/// websrv shuts down, it doesn't wait for confirmations.
 async fn forward<S, C>(
     viewer: &mut Viewer,
     name: &str,
@@ -1130,6 +1134,10 @@ async fn forward<S, C>(
                         ended = true;
                     }
                 }
+            }
+            () = viewer.shutdown.cancelled(), if ended => {
+                send_frame(sink, subscriber_ended()).await;
+                break;
             }
             scan = viewer.scans.next(), if writer.is_ready() => {
                 if let Some(skips) = skip_log.due(viewer.scans.skipped, Instant::now()) {
@@ -1241,14 +1249,16 @@ pub async fn websocket_handler<T: WebSocketContext>(
         }
     };
 
+    let shutdown = ctx.shutdown_token();
     let (mut viewer, membership) = ctx.topic_relays().join(
         &topic,
         ctx.zenoh_session(),
-        ctx.shutdown_token(),
+        shutdown.clone(),
         ctx.bridge_observer(&topic),
         params.timing,
     );
     viewer.packed = body;
+    viewer.shutdown = shutdown.unwrap_or_default();
 
     tokio::spawn(async move {
         let name = format!("{} on {topic}", membership.number);

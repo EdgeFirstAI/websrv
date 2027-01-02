@@ -313,6 +313,26 @@ async fn a_client_that_stops_confirming_gets_two_scans_and_then_the_newest() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_with_unconfirmed_scans_is_closed_at_once_on_shutdown() {
+    let server = Server::start().await;
+    let mut client = server.connect("test/a", "test/a/?format=packed").await;
+    for sec in 1..=2 {
+        server.publish("test/a", &cloud(sec)).await;
+        assert_eq!(client.next_packed().await, sec);
+    }
+    server.publish("test/a", &cloud(3)).await;
+    client.expect_silence().await;
+    server.ctx.shutdown.cancel();
+    let message = tokio::time::timeout(Duration::from_secs(3), client.next_unlimited())
+        .await
+        .expect("the connection was not closed at once");
+    let Message::Close(Some(frame)) = message else {
+        panic!("expected a close frame, got {message:?}");
+    };
+    assert_eq!(u16::from(frame.code), 1001);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_never_confirms_does_not_hold_back_another() {
     let server = Server::start().await;
     let mut silent = server.connect("test/a", "test/a/?format=packed").await;

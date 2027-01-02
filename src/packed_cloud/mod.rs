@@ -79,7 +79,8 @@ pub fn pack_scalar(cdr: &[u8]) -> Option<Vec<u8>> {
 /// `level` from 1, the fastest, to 9.
 ///
 /// Returns `None` if there is no memory for the result, and for a message that
-/// isn't packed or whose body is compressed already.
+/// isn't packed or whose body is compressed already. Aborts like any other
+/// allocation if there is none for the compressor itself.
 pub fn compress(message: &[u8], level: u8) -> Option<Vec<u8>> {
     if !message.starts_with(&[MAGIC.as_slice(), &[VERSION, BODY_PLAIN]].concat()) {
         return None;
@@ -159,7 +160,8 @@ fn header(
     let length = u16::try_from(FIXED_HEADER + frame.len() + 1 + entries).ok()?;
 
     let stamp = cloud.stamp();
-    let mut header = Vec::with_capacity(length.into());
+    let mut header = Vec::new();
+    header.try_reserve_exact(length.into()).ok()?;
     header.extend(MAGIC);
     header.extend([VERSION, BODY_PLAIN]);
     header.extend(length.to_le_bytes());

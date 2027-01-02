@@ -59,10 +59,11 @@ class Device:
         return dict(line.split("\t", 1) for line in output.splitlines() if "\t" in line)
 
     async def time_s(self):
-        """Returns the device's clock in seconds since the Unix epoch."""
+        """Returns the earliest and the latest time that the device's clock can
+        show, in seconds since the Unix epoch."""
         return parse_time(await self.run("date +%s.%N"))
 
-    async def skips(self, since_s, until_s):
+    async def skips(self, since, until):
         """Returns what websrv logged as skipped between two times of the
         device's clock, as `parse_skips` does."""
         output = await self.run(
@@ -71,9 +72,9 @@ class Device:
             "echo readable\n"
             'journalctl $units --since "@$1" -o short-unix -q '
             '| grep -e "lagged by" -e "point clouds in" || true\n',
-            int(since_s),
+            int(since[0]),
         )
-        return parse_skips(output, since_s, until_s)
+        return parse_skips(output, since, until)
 
 
 async def traffic_rules():
@@ -93,19 +94,23 @@ def parse_traffic_rules(output):
 
 
 def parse_time(output):
-    """Returns the seconds in the output of `date +%s.%N`. The fraction is left
-    out if `date` cannot write it."""
-    return float(re.match(r"\d+(\.\d+)?", output).group())
+    """Returns the earliest and the latest time in seconds that the output of
+    `date +%s.%N` stands for. They are 1 s apart if `date` cannot write the
+    fraction."""
+    seconds, fraction = re.match(r"(\d+)(\.\d+)?", output).groups()
+    time_s = float(seconds + (fraction or ""))
+    return time_s, time_s if fraction else time_s + 1
 
 
-def parse_skips(output, since_s, until_s):
-    """Returns the messages and scans skipped between `since_s` and `until_s`
-    according to the journal lines in the output of `Device.skips`.
+def parse_skips(output, since, until):
+    """Returns the messages and scans skipped between `since` and `until`
+    according to the journal lines in the output of `Device.skips`. Each of the
+    two is the earliest and the latest time it can be.
 
     `messages` counts what full queues lost, over all topics. `scans` holds the
     skipped point clouds by topic and connection number. A log line covers a
-    length of time: `least` counts the lines that lie within the two times, and
-    `most` also those that lie partly within them. Returns None if the journal
+    length of time: `least` counts the lines that lie within the two times in
+    any case, and `most` also those that can lie partly within them. Returns None if the journal
     could not be read.
     """
     lines = output.splitlines()
@@ -115,18 +120,18 @@ def parse_skips(output, since_s, until_s):
     for line in lines[1:]:
         written_s = float(line.split(" ", 1)[0])
         if lagged := re.search(r"lagged by (\d+) messages", line):
-            if since_s <= written_s <= until_s:
+            if since[0] <= written_s <= until[1]:
                 messages += int(lagged.group(1))
         elif skipped := re.search(
             r"WebSocket (\d+) on (.+) skipped (\d+) point clouds in ([\d.]+) s", line
         ):
             number, topic, count, period_s = skipped.groups()
             started_s = written_s - float(period_s)
-            if started_s >= until_s or written_s <= since_s:
+            if started_s >= until[1] or written_s <= since[0]:
                 continue
             entry = scans.setdefault(topic, {}).setdefault(number, {"least": 0, "most": 0})
             entry["most"] += int(count)
-            if started_s >= since_s and written_s <= until_s:
+            if started_s >= since[1] and written_s <= until[0]:
                 entry["least"] += int(count)
     return {"messages": messages, "scans": scans}
 

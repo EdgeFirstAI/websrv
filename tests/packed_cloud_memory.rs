@@ -74,16 +74,15 @@ fn cloud(points: usize, point_step: usize, others: usize, count: u32) -> Vec<u8>
 }
 
 /// Packs `cdr` both ways and returns the most bytes one of them asked for, and
-/// whether the cloud was packed.
+/// whether the cloud was packed, which must be the same for both.
 fn allocated(cdr: &[u8]) -> (usize, bool) {
-    let mut most = 0;
-    let mut packed = false;
-    for pack in [pack, pack_scalar] {
+    let [(bytes, packed), (scalar_bytes, scalar_packed)] = [pack, pack_scalar].map(|pack| {
         let before = ALLOCATED.get();
-        packed = pack(cdr).is_some();
-        most = most.max(ALLOCATED.get() - before);
-    }
-    (most, packed)
+        let packed = pack(cdr).is_some();
+        (ALLOCATED.get() - before, packed)
+    });
+    assert_eq!(packed, scalar_packed);
+    (bytes.max(scalar_bytes), packed)
 }
 
 #[test]

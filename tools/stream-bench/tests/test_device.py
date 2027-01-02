@@ -194,6 +194,21 @@ class ScriptTest(unittest.TestCase):
             rf"^{digest}, {os.path.getsize(running)} bytes, [-0-9]+ [:0-9]+, {running}$",
         )
 
+    def test_an_unreadable_running_program_is_marked(self):
+        above_every_pid = 2**22 + 1
+        with tempfile.TemporaryDirectory() as directory:
+            program = Path(directory, "program")
+            program.write_bytes(b"installed")
+            digest = hashlib.sha256(b"installed").hexdigest()[:12]
+            versions = self.service_versions(
+                directory, {"edgefirst-websrv": ("loaded", above_every_pid, program)}
+            )
+        self.assertRegex(
+            versions["websrv"],
+            rf"^{digest}, 9 bytes, [-0-9]+ [:0-9]+, {program}, "
+            "program of the running process not readable$",
+        )
+
     def test_a_failing_script_is_an_error(self):
         with self.assertRaisesRegex(RuntimeError, "exited with 3: no"):
             asyncio.run(device.Device().run("echo no >&2; exit 3"))

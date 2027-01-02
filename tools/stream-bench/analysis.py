@@ -308,6 +308,16 @@ def summarize_memory(samples):
     }
 
 
+def _covers(samples, window_s):
+    """Returns whether readings reach from the start to the end of `window_s`
+    seconds, give or take a tenth of it or two readings."""
+    if len(samples) < 2:
+        return False
+    times = [sample["atMs"] / 1000 for sample in samples]
+    interval = statistics.median(b - a for a, b in zip(times, times[1:]))
+    return times[-1] - times[0] >= window_s - max(window_s / 10, 2 * interval)
+
+
 def summarize_page(report, offsets, ended_ms, period=None, processes=()):
     """Summarizes everything in a page's report. Takes the same as
     `summarize_scans`, and the memory readings of the browser's processes."""
@@ -327,7 +337,7 @@ def summarize_page(report, offsets, ended_ms, period=None, processes=()):
             "max_ms": max(durations, default=0),
         },
         "memory": summarize_memory(report["memory"]),
-        "process_memory": summarize_memory(processes),
+        "process_memory": summarize_memory(processes) if _covers(processes, window_s) else None,
     }
 
 

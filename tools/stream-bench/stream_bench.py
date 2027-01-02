@@ -152,13 +152,15 @@ def page_for(arguments):
 
 def page_address(arguments, page):
     """Returns the address that opens `page` with timing and the form of point
-    clouds asked for. They replace parameters of the same name in its path."""
+    clouds asked for. They replace `timing` and `format` in its path."""
     parts = urllib.parse.urlsplit(arguments.url.rstrip("/") + page["path"])
     added = {"timing": "true"}
     if arguments.format != "plain":
         added["format"] = arguments.format
     kept = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
-    query = [(name, value) for name, value in kept if name not in added] + list(added.items())
+    query = [(name, value) for name, value in kept if name not in ("timing", "format")] + list(
+        added.items()
+    )
     return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
 
 

@@ -8,17 +8,18 @@
 <canvas id="view" width="800" height="800"></canvas>
 <script>
 const nowMs = () => performance.timeOrigin + performance.now()
+const INVALID = -32768
 const select = document.getElementById('color-mode')
 const packed = new URLSearchParams(location.search).get('format') === 'packed'
-let received = 'plain'
 const canvas = document.getElementById('view').getContext('2d')
-let socket, pending, topic, startedMs, scans, frames, longTasks, memory, previousFrame
+let socket, pending, topic, startedMs, scans, plainScans, frames, longTasks, memory, previousFrame
 let decoding = Promise.resolve()
 let samples = []
 
 function reset() {
     startedMs = nowMs()
     scans = []
+    plainScans = 0
     frames = []
     longTasks = []
     memory = []
@@ -47,6 +48,7 @@ function onText(message, atMs) {
 }
 
 const isPacked = (view) => view.getUint32(0, false) === 0x5043504b
+const receivedFormat = () => (scans.length > 0 && plainScans === 0 ? 'packed' : 'plain')
 
 function readPlain(buffer, view) {
     const step = 16
@@ -76,7 +78,7 @@ function readPacked(body, view) {
         for (let i = 0; i < count; i++) {
             const code = body[2 * axis * count + i] | body[(2 * axis + 1) * count + i] << 8
             steps = (steps + (code >>> 1 ^ -(code & 1))) << 16 >> 16
-            points[2 * i + axis] = steps * metres
+            points[2 * i + axis] = steps === INVALID ? NaN : steps * metres
         }
     }
     return points
@@ -85,7 +87,7 @@ function readPacked(body, view) {
 function onScan(buffer, arrivedMs, socket) {
     const view = new DataView(buffer)
     const at = isPacked(view) ? 8 : 4
-    received = isPacked(view) ? 'packed' : 'plain'
+    if (!isPacked(view)) plainScans++
     const scan = {
         sec: view.getInt32(at, true), nanosec: view.getUint32(at + 4, true), bytes: buffer.byteLength,
         receivedNs: null, writtenNs: null, arrivedMs, decodedMs: null, drawnMs: null,
@@ -151,7 +153,7 @@ connect('lidar/points')
 window.streamTiming = {
     reset,
     report: () => ({
-        version: 1, page: 'lidar', format: received, topic, startedMs, offset: bestOffset(), scans,
+        version: 1, page: 'lidar', format: receivedFormat(), topic, startedMs, offset: bestOffset(), scans,
         frames: { count: frames.length, intervalsMs: frames }, longTasks, memory,
     }),
 }

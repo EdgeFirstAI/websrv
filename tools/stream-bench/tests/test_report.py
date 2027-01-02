@@ -260,6 +260,12 @@ class PackedTest(unittest.TestCase):
         ):
             self.assertEqual(report.sent_for_a_viewer(results, report.group(others)), expected)
 
+    def test_traffic_for_a_viewer_is_that_of_the_interface_it_uses(self):
+        idle, packed = make_result(0), make_packed(1)
+        idle["device"]["sent_mbit_s"] = {"lo": 0.0, "eth0": 100.0, "eth1": 0.0}
+        packed["device"]["sent_mbit_s"] = {"lo": 50.0, "eth0": 100.0, "eth1": 10.0}
+        self.assertEqual(report.sent_for_a_viewer([packed], report.group([idle])), 10)
+
     def test_no_more_than_two_scans_may_be_unconfirmed(self):
         name = "Scans written and not decoded, at most"
         for scans, expected in (
@@ -273,6 +279,22 @@ class PackedTest(unittest.TestCase):
                 del result["viewers"][0]["summary"]["scans"]["unconfirmed_range"]
             self.assertEqual(verdicts(result)[name], expected)
         self.assertNotIn(name, verdicts(make_result(1, "poor", unconfirmed_range=[9, 9])))
+
+    def test_a_viewer_without_a_range_leaves_the_target_undecided(self):
+        def without(name):
+            result = make_packed(1, network="poor", repeat=2)
+            del result["viewers"][0]["summary"]["scans"][name]
+            return result
+
+        for row, name in (
+            ("Scans written and not decoded, at most", "unconfirmed_range"),
+            ("Scans behind, at most", "scans_behind_range"),
+        ):
+            known = make_packed(1, network="poor")
+            self.assertEqual(verdicts(known)[row], "met")
+            self.assertEqual(verdicts(known, without(name))[row], "not decided")
+            over = make_packed(1, network="poor", **{name: [3, 4]})
+            self.assertEqual(verdicts(over, without(name))[row], "missed")
 
     def test_waiting_and_inflating_do_not_count_against_the_main_thread(self):
         def row(result):
@@ -491,6 +513,7 @@ class PageTest(unittest.TestCase):
             (["--page-path", "/a?layout=3d"], "/a?layout=3d&timing=true"),
             (["--page-path", "/a?x=1&timing=false#b"], "/a?x=1&timing=true#b"),
             (["--page-path", "/a?format=x", "--format", "packed"], "/a?timing=true&format=packed"),
+            (["--page-path", "/a?format=packed"], "/a?timing=true"),
             (["--page-path", "/a?"], "/a?timing=true"),
         ):
             arguments = self.arguments(*options)

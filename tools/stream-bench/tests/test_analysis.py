@@ -333,6 +333,20 @@ class PageTest(unittest.TestCase):
         self.assertAlmostEqual(summary["memory"]["last_mb"], 61)
         self.assertAlmostEqual(summary["memory"]["minutes"], 2)
 
+    def test_the_memory_of_the_processes_needs_readings_of_the_whole_run(self):
+        readings = [{"atMs": i * 5000, "usedBytes": 50e6} for i in range(361)]
+        for taken, expected in (
+            (readings, True),
+            (readings[::3], True),
+            (readings[:12], False),
+            (readings[-12:], False),
+            ([], False),
+        ):
+            report = make_report([], 0)
+            ended_ms = report["startedMs"] + 1_801_000
+            summary = analysis.summarize_page(report, [], ended_ms, None, taken)
+            self.assertEqual(summary["process_memory"] is not None, expected)
+
 
 class TopicTest(unittest.TestCase):
     def message(self, stamp_ms, at_ms=None):

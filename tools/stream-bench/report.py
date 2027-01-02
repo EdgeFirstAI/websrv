@@ -217,15 +217,27 @@ def with_viewers(results, count, groups, any_format=False):
 
 
 def sent_for_a_viewer(results, others):
-    """Returns the Mbit/s that the device sent on its busiest interface for
-    each viewer, above what it sent without one. Returns None if there is no
-    run without a viewer or websrv ran on the viewers' computer."""
+    """Returns the Mbit/s that the device sent for each viewer, above what it
+    sent without one, on the network interface where that is the most. Returns
+    None if there is no run without a viewer or websrv ran on the viewers'
+    computer."""
     if any(result.get("local") for result in results):
         return None
     viewers = results[0]["config"]["viewers"]
-    sent = median_of(results, busiest_interface)
-    idle = median_of(with_viewers(results, 0, others), busiest_interface)
-    return None if None in (sent, idle) or not viewers else (sent - idle) / viewers
+    idle_results = with_viewers(results, 0, others)
+    if not viewers or not idle_results:
+        return None
+
+    def added(interface):
+        def read(result):
+            return result["device"]["sent_mbit_s"].get(interface)
+
+        sent, idle = median_of(results, read), median_of(idle_results, read)
+        return None if sent is None else sent - (idle or 0)
+
+    names = {name for result in results for name in result["device"]["sent_mbit_s"]} - {"lo"}
+    found = [rate for rate in map(added, names) if rate is not None]
+    return max(found) / viewers if found else None
 
 
 def websrv_rows(results, others, baseline=None):
@@ -353,14 +365,25 @@ def memory_rows(results):
     ]
 
 
+def range_verdict(results, name, limit):
+    """Returns the verdict on the range `name` of every viewer's scans, which
+    must not go over `limit`. It is not decided if a range is missing and none
+    is above the limit."""
+    ranges = [
+        scans.get(name) or (None, None) for result in results for scans in viewer_scans(result)
+    ]
+    known = [(least, most) for least, most in ranges if most is not None]
+    if not known:
+        return NOT_MEASURED
+    if max(least for least, _ in known) > limit:
+        return MISSED
+    complete = len(known) == sum(len(result["viewers"]) for result in results)
+    return MET if complete and max(most for _, most in known) <= limit else UNDECIDED
+
+
 def unconfirmed_row(results):
     """Returns the row on the packed scans that websrv sent ahead."""
-    least = highest_of(results, lambda r: unconfirmed_scans(r, "least"))
-    most = highest_of(results, lambda r: unconfirmed_scans(r, "most"))
-    if most is None:
-        verdict = NOT_MEASURED
-    else:
-        verdict = MET if most <= 2 else MISSED if least > 2 else UNDECIDED
+    verdict = range_verdict(results, "unconfirmed_range", 2)
     return "Scans written and not decoded, at most", "2", unconfirmed_text(results), verdict
 
 
@@ -379,7 +402,7 @@ def poor_network_rows(results):
             f"{behind:.0f}, from {least:.0f} to {most:.0f} "
             f"with a clock uncertainty of {doubt:.1f} ms"
         )
-        verdict = MET if most <= 2 else MISSED if least > 2 else UNDECIDED
+        verdict = range_verdict(results, "scans_behind_range", 2)
 
     def drawn_share(result):
         shares = [scans["drawn"] / scans["slots"] for scans in viewer_scans(result)]

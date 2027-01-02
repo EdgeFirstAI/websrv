@@ -16,11 +16,12 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::response::IntoResponse;
 
-use futures::{Sink, SinkExt, Stream, StreamExt};
+use futures::{FutureExt, Sink, SinkExt, Stream, StreamExt};
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -590,6 +591,31 @@ impl WaitingScans {
         }
     }
 
+    /// Returns whether a cloud is waiting.
+    fn is_waiting(&self) -> bool {
+        let latest = self.latest.borrow();
+        let taken = |index| {
+            self.places
+                .get(index)
+                .map_or(0, |place: &Place| place.sequence)
+        };
+        latest
+            .0
+            .iter()
+            .enumerate()
+            .any(|(index, latest)| taken(index) < latest.sequence)
+    }
+
+    /// Returns a future that completes [`SEND_TIMEOUT`] after the topic's
+    /// subscriber has ended.
+    fn closing_deadline(&self) -> impl Future<Output = ()> {
+        let mut latest = self.latest.clone();
+        async move {
+            while latest.changed().await.is_ok() {}
+            tokio::time::sleep(SEND_TIMEOUT).await;
+        }
+    }
+
     /// Discards the waiting clouds and returns how many clouds were skipped in
     /// all, including those.
     fn finish(mut self) -> u64 {
@@ -948,30 +974,9 @@ impl ScanWriter {
     }
 }
 
-/// Writes the waiting point clouds that `writer` is ready for and then a close
-/// frame. Gives up when a write fails or the client has not taken them all
-/// within [`SEND_TIMEOUT`]. `name` stands for the connection in log messages.
-async fn close_viewer<S>(
-    scans: &mut WaitingScans,
-    sink: &mut S,
-    writer: &mut ScanWriter,
-    name: &str,
-) where
-    S: Sink<Frame> + Unpin,
-{
-    let closing = async {
-        while writer.is_ready() {
-            let Some(scan) = scans.take() else { break };
-            if !writer.send(sink, scan, name).await {
-                return;
-            }
-        }
-        let close = Frame::close(CloseCode::Away, b"subscriber ended");
-        let _ = sink.send(close).await;
-    };
-    if tokio::time::timeout(SEND_TIMEOUT, closing).await.is_err() {
-        info!("WebSocket {name} did not take its last messages in time");
-    }
+/// Returns the close frame for a topic whose subscriber has ended.
+fn subscriber_ended() -> Frame {
+    Frame::close(CloseCode::Away, b"subscriber ended")
 }
 
 /// Decides when a connection's skipped point clouds are logged.
@@ -1045,7 +1050,8 @@ fn skip_message(name: &str, skips: &Skips) -> String {
 }
 
 /// Forwards the messages of `viewer` to a client until the client leaves, a
-/// write fails or the topic's subscriber ends.
+/// write fails or the topic's subscriber ends. The client then has
+/// [`SEND_TIMEOUT`] to take what is queued or waiting and the close frame.
 ///
 /// If the viewer reports timing, point clouds are followed by timing messages
 /// and pings in `stream` are answered. If it gets packed point clouds, no cloud
@@ -1058,16 +1064,57 @@ where
     S: Sink<Frame> + Unpin,
     C: Stream<Item = Frame> + Unpin,
 {
-    let mut writer = ScanWriter::new(&viewer);
+    let mut skip_log = SkipLog::new(Instant::now());
+    let deadline = viewer.scans.closing_deadline();
+    let in_time = tokio::select! {
+        () = forward(&mut viewer, name, sink, stream, &mut skip_log) => true,
+        () = deadline => false,
+    };
+    if !in_time {
+        info!("WebSocket {name} did not take its last messages in time");
+        let _ = sink.send(subscriber_ended()).now_or_never();
+    }
+
+    let skipped = viewer.scans.finish();
+    if let Some(skips) = skip_log.rest(skipped, Instant::now()) {
+        warn!("{}", skip_message(name, &skips));
+    }
+    skipped
+}
+
+/// Does the work of [`serve_viewer`] without the limit on the time to close.
+/// Once the subscriber has ended and the queue is empty, it writes the waiting
+/// clouds as the client confirms earlier ones, and then a close frame.
+async fn forward<S, C>(
+    viewer: &mut Viewer,
+    name: &str,
+    sink: &mut S,
+    stream: &mut C,
+    skip_log: &mut SkipLog,
+) where
+    S: Sink<Frame> + Unpin,
+    C: Stream<Item = Frame> + Unpin,
+{
+    let mut writer = ScanWriter::new(viewer);
     let reads_text = writer.timing || viewer.packed.is_some();
     let mut pong_limit = PongLimit::default();
-    let mut skip_log = SkipLog::new(Instant::now());
     let mut ping_interval =
         tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
 
+    let mut ended = false;
     loop {
+        if ended && (writer.is_ready() || !viewer.scans.is_waiting()) {
+            let Some(scan) = viewer.scans.take() else {
+                send_frame(sink, subscriber_ended()).await;
+                break;
+            };
+            if !writer.send(sink, scan, name).await {
+                break;
+            }
+            continue;
+        }
         tokio::select! {
-            message = viewer.queue.recv() => {
+            message = viewer.queue.recv(), if !ended => {
                 match message {
                     Ok(Message::Plain(data)) => {
                         if !send_frame(sink, Frame::binary(data)).await { break; }
@@ -1080,8 +1127,7 @@ where
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         warn!("Zenoh subscriber ended, closing WebSocket");
-                        close_viewer(&mut viewer.scans, sink, &mut writer, name).await;
-                        break;
+                        ended = true;
                     }
                 }
             }
@@ -1128,12 +1174,6 @@ where
             }
         }
     }
-
-    let skipped = viewer.scans.finish();
-    if let Some(skips) = skip_log.rest(skipped, Instant::now()) {
-        warn!("{}", skip_message(name, &skips));
-    }
-    skipped
 }
 
 /// WebSocket handler for `/api/rt/{*topic}` routes.
@@ -1300,7 +1340,7 @@ mod tests {
     use super::*;
     use crate::topics::{LivenessConfig, TopicLiveness};
     use futures::channel::mpsc;
-    use futures::future::{BoxFuture, FutureExt};
+    use futures::future::BoxFuture;
     use std::cell::Cell;
 
     #[test]
@@ -1368,6 +1408,14 @@ mod tests {
             .unwrap()
             .into_cdr()
             .into()
+    }
+
+    /// A cloud that can be packed, with `sec` as its stamp.
+    fn packable_cloud(sec: i32) -> Bytes {
+        let mut data = FUSION_LIDAR.to_vec();
+        data[4..8].copy_from_slice(&sec.to_le_bytes());
+        data[8..12].copy_from_slice(&5u32.to_le_bytes());
+        data.into()
     }
 
     /// A client whose connection takes one frame at a time, when it is read.
@@ -1533,27 +1581,62 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_slow_client_has_one_send_timeout_for_all_waiting_scans() {
+    async fn a_slow_client_has_one_send_timeout_after_the_subscriber_ended() {
         let relay = Relay::new(|| 0);
-        let mut viewer = relay.viewer(false);
+        let (mut client, serving) = connect(&relay, false);
         for sec in 1..=MAX_SCAN_KEYS as i32 {
             relay.send_scan(&format!("cloud/{sec}"), cloud(sec), Some(0));
+            relay.send(Bytes::from_static(b"queued"));
         }
-        let mut writer = ScanWriter::new(&viewer);
-        let (mut sink, mut frames) = mpsc::channel(0);
+        drop(relay);
         let start = tokio::time::Instant::now();
         let reading = async {
             loop {
                 tokio::time::sleep(SEND_TIMEOUT * 2 / 5).await;
-                frames.next().await;
+                client.read();
             }
         };
         tokio::select! {
-            _ = close_viewer(&mut viewer.scans, &mut sink, &mut writer, "test") => {}
+            _ = serving => {}
             () = reading => {}
         }
         assert_eq!(start.elapsed(), SEND_TIMEOUT);
-        assert_eq!(viewer.scans.finish(), MAX_SCAN_KEYS as u64 - 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_packed_scan_is_sent_when_it_is_confirmed_in_time() {
+        for confirms in [true, false] {
+            let relay = Relay::new(|| 0);
+            let mut viewer = relay.viewer(false);
+            viewer.packed = Some(PackedBody::Plain);
+            let (mut sink, mut frames) = mpsc::channel(8);
+            let (to_server, mut stream) = mpsc::unbounded();
+            let serving =
+                tokio::spawn(
+                    async move { serve_viewer(viewer, "test", &mut sink, &mut stream).await },
+                );
+            for sec in 1..=3 {
+                relay.send_scan(KEY, packable_cloud(sec), Some(0));
+                if sec < 3 {
+                    assert_eq!(frames.next().await.unwrap().opcode(), OpCode::Binary);
+                }
+            }
+            let start = tokio::time::Instant::now();
+            drop(relay);
+            tokio::time::sleep(SEND_TIMEOUT / 2).await;
+            if confirms {
+                let ack = r#"{"ack":{"sec":1,"nanosec":5}}"#;
+                to_server.unbounded_send(Frame::text(ack)).unwrap();
+                let scan = frames.next().await.unwrap();
+                assert_eq!(packed_cloud::stamp(scan.payload()).unwrap().sec, 3);
+                assert_eq!(frames.next().await.unwrap().opcode(), OpCode::Close);
+                assert_eq!(serving.await.unwrap(), 0);
+            } else {
+                assert_eq!(frames.next().await.unwrap().opcode(), OpCode::Close);
+                assert_eq!(serving.await.unwrap(), 1);
+                assert_eq!(start.elapsed(), SEND_TIMEOUT);
+            }
+        }
     }
 
     thread_local! {

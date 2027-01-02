@@ -193,7 +193,7 @@ sequenceDiagram
 
 **No connection waits for another.** The relay never waits for a connection. Each connection has its own task, position in the queue and waiting place.
 
-**End of the subscriber.** The relay's task holds the only lasting reference to the sending side. When it ends (declare failure, receive error, shutdown), each connection sends what it still has queued, then the waiting clouds and a Close frame (1001), for which it has 5 s in all, and the client reconnects to a new relay.
+**End of the subscriber.** The relay's task holds the only lasting reference to the sending side. When it ends (declare failure, receive error, shutdown), each connection sends what it still has queued, then the waiting clouds and a Close frame (1001), and the client reconnects to a new relay. A client has 5 s from the end of the subscriber to take all of it. A packed cloud that waits for a confirmation is sent if the confirmation comes within that time.
 
 In `serve_viewer`, the loop of a connection, the queue, the waiting clouds (`WaitingScans`), client messages and pings are separate branches of one `select!`. The loop writes one message at a time, so a write that takes long holds up all four.
 

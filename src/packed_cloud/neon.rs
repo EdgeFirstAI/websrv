@@ -3,7 +3,15 @@
 
 //! Writes the body of a packed message with NEON instructions.
 
-use std::arch::aarch64::*;
+use std::arch::aarch64::{
+    float32x4_t, uint8x16_t, vabsq_f32, vandq_s32, vandq_u32, vbsl_s16, vcleq_f32, vcvt_f64_f32,
+    vcvt_high_f64_f32, vcvtaq_s64_f64, vdup_n_s16, vdupq_n_f32, vdupq_n_f64, vdupq_n_s32,
+    vdupq_n_u8, veorq_s16, vget_low_f32, vld1q_f32, vld1q_s16, vld1q_u8, vmaxq_s32, vmaxvq_s32,
+    vmovn_s32, vmovn_u32, vmulq_f64, vqabsq_s32, vqmovn_high_s64, vqmovn_s64,
+    vreinterpretq_f32_f64, vreinterpretq_f32_u8, vreinterpretq_f64_f32, vreinterpretq_s32_u32,
+    vreinterpretq_u8_s16, vshlq_n_s16, vshrq_n_s16, vst1_s16, vst1q_u8, vsubq_s16, vtrn1q_f32,
+    vtrn1q_f64, vtrn2q_f32, vtrn2q_f64, vuzp1q_u8, vuzp2q_u8, vzip1q_u8, vzip2q_u8,
+};
 
 use super::{difference_code, Points, FINEST_STEP_UM, INVALID, MAX_STEPS};
 

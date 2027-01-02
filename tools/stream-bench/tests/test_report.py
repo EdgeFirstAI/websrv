@@ -58,6 +58,7 @@ def make_result(viewers=1, network="wired", duration=120, repeat=1, cpu=10.0, hz
             "duration_s": duration,
         },
         "headless": False,
+        "scan_rate_hz": 10,
         "versions": {"websrv": "4.5.0"},
         "device": {
             "processes": {"edgefirst-websr": {"cpu_percent": cpu, "rss_max_mb": 30}},
@@ -135,6 +136,23 @@ class TargetsTest(unittest.TestCase):
         ]
         self.assertEqual(verdicts(*results)[name], "not decided")
         self.assertIn("49.0 ± 10.0 ms", report.latency_rows(results)[0])
+
+    def test_scans_are_not_all_delivered_without_a_scan_rate(self):
+        name = "Scans decoded in the browser"
+        without = {**make_result(2, repeat=2), "scan_rate_hz": None}
+        self.assertEqual(verdicts(make_result(2), without)[name], "not decided")
+        poor = {**make_result(2, decoded=1000), "scan_rate_hz": None}
+        self.assertEqual(verdicts(poor)[name], "missed")
+
+    def test_a_latency_without_the_times_of_every_viewer_is_not_met(self):
+        name = "Scan received by websrv to decoded, median"
+        self.assertEqual(verdicts(make_result(2))[name], "met")
+        few = make_result(2, repeat=2, timed=1000)
+        none = make_result(2, repeat=2, timed=0, latency_ms=None, clock_uncertainty_ms=None)
+        for incomplete in (few, none):
+            self.assertEqual(verdicts(make_result(2), incomplete)[name], "not decided")
+        slow = {"received_to_decoded": spread(90)}
+        self.assertEqual(verdicts(make_result(2, latency_ms=slow), none)[name], "missed")
 
     def test_runs_of_another_length_are_not_compared(self):
         long = [make_result(count, duration=1800, cpu=1, hz=5) for count in (0, 1)]
@@ -265,6 +283,9 @@ class PackedTest(unittest.TestCase):
         idle["device"]["sent_mbit_s"] = {"lo": 0.0, "eth0": 100.0, "eth1": 0.0}
         packed["device"]["sent_mbit_s"] = {"lo": 50.0, "eth0": 100.0, "eth1": 10.0, "tun0": 90.0}
         self.assertEqual(report.sent_for_a_viewer([packed], report.group([idle])), 10)
+        again = make_packed(1, repeat=2)
+        again["device"]["sent_mbit_s"] = {"lo": 50.0, "eth0": 100.0}
+        self.assertEqual(report.sent_for_a_viewer([packed, again], report.group([idle])), 0)
 
     def test_no_more_than_two_scans_may_be_unconfirmed(self):
         name = "Scans written and not decoded, at most"

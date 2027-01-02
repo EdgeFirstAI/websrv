@@ -151,7 +151,7 @@ def scans_row(results):
         verdict = NOT_MEASURED
     elif known < 0.99 or (with_skips is not None and with_skips < 0.99):
         verdict = MISSED
-    elif share >= 0.99:
+    elif share >= 0.99 and all(result["scan_rate_hz"] for result in results):
         verdict = MET
     else:
         verdict = UNDECIDED
@@ -165,6 +165,20 @@ def scans_row(results):
         least = highest_of(results, lambda r: skipped_scans(r, "least"))
         measured += f"; websrv skipped {least} to {skipped} for one viewer"
     return "Scans decoded in the browser", "at least 99% of those published", measured, verdict
+
+
+def all_timed(results):
+    """Returns whether at least 99% of the scans of every viewer have times in
+    the clock of the device."""
+    return all(
+        len(viewer_scans(result)) == len(result["viewers"])
+        and all(
+            scans.get("clock_uncertainty_ms") is not None
+            and scans["timed"] >= 0.99 * scans["arrived"]
+            for scans in viewer_scans(result)
+        )
+        for result in results
+    )
 
 
 def latency_rows(results):
@@ -184,7 +198,7 @@ def latency_rows(results):
 
         low, value, high = at_end(-1), at_end(0), at_end(1)
         verdict = judge(high, limit)
-        if verdict == MISSED and low <= limit:
+        if (verdict == MISSED and low <= limit) or (verdict == MET and not all_timed(results)):
             verdict = UNDECIDED
         measured = (
             "-" if value is None else f"{value:.1f} ± {max(high - value, value - low):.1f} ms"
@@ -230,13 +244,13 @@ def sent_for_a_viewer(results, others):
 
     def added(interface):
         def read(result):
-            return result["device"]["sent_mbit_s"].get(interface)
+            return result["device"]["sent_mbit_s"][interface]
 
-        sent, idle = median_of(results, read), median_of(idle_results, read)
-        return None if None in (sent, idle) else sent - idle
+        return median_of(results, read) - median_of(idle_results, read)
 
-    names = {name for result in results for name in result["device"]["sent_mbit_s"]} - {"lo"}
-    found = [rate for rate in map(added, names) if rate is not None]
+    interfaces = (set(result["device"]["sent_mbit_s"]) for result in [*results, *idle_results])
+    names = set.intersection(*interfaces) - {"lo"}
+    found = [added(name) for name in names]
     return max(found) / viewers if found else None
 
 

@@ -341,6 +341,7 @@ class PageTest(unittest.TestCase):
             (readings[:12], False),
             (readings[-12:], False),
             (readings[:100] + readings[-100:], False),
+            (readings[:271:90], False),
             ([], False),
         ):
             report = make_report([], 0)

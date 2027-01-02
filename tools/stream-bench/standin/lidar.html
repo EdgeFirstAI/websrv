@@ -50,14 +50,43 @@ function onText(message, atMs) {
 const isPacked = (view) => view.getUint32(0, false) === 0x5043504b
 const receivedFormat = () => (scans.length > 0 && plainScans === 0 ? 'packed' : 'plain')
 
-function readPlain(buffer, view) {
-    const step = 16
-    const count = Math.floor((buffer.byteLength - 200) / step)
-    const start = buffer.byteLength - 4 - count * step
-    const points = new Float32Array(count * 2)
-    for (let i = 0; i < count; i++) {
-        points[2 * i] = view.getFloat32(start + i * step, true)
-        points[2 * i + 1] = view.getFloat32(start + i * step + 4, true)
+// Returns where the points of a little-endian CDR PointCloud2 are.
+function layoutOf(view) {
+    let at = 12
+    const word = () => {
+        at = (at + 3) & ~3
+        at += 4
+        return view.getUint32(at - 4, true)
+    }
+    const text = () => {
+        const length = word()
+        at += length
+        return String.fromCharCode(...new Uint8Array(view.buffer, at - length, length - 1))
+    }
+    text()
+    const height = word()
+    const width = word()
+    const offsets = {}
+    for (let fields = word(); fields > 0; fields--) {
+        const name = text()
+        offsets[name] = word()
+        at += 1
+        word()
+    }
+    at += 1
+    const pointStep = word()
+    const rowStep = word()
+    word()
+    return { height, width, pointStep, rowStep, x: at + offsets.x, y: at + offsets.y }
+}
+
+function readPlain(view) {
+    const { height, width, pointStep, rowStep, x, y } = layoutOf(view)
+    const points = new Float32Array(height * width * 2)
+    for (let i = 0; i < height * width; i++) {
+        const point = Math.floor(i / width) * rowStep + (i % width) * pointStep
+        points[2 * i] = view.getFloat32(x + point, true)
+        points[2 * i + 1] = view.getFloat32(y + point, true)
     }
     return points
 }
@@ -98,7 +127,7 @@ function onScan(buffer, arrivedMs, socket) {
 
 async function decode(scan, buffer, view, socket) {
     try {
-        const points = isPacked(view) ? readPacked(await packedBody(buffer, view), view) : readPlain(buffer, view)
+        const points = isPacked(view) ? readPacked(await packedBody(buffer, view), view) : readPlain(view)
         scan.decodedMs = nowMs()
         pending = { scan, points }
     } catch (error) {

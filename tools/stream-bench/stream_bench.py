@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import datetime
 import json
+import math
 import platform
 import sys
 import time
@@ -222,9 +223,8 @@ async def measure_pages(viewers, taps, device, arguments):
         asyncio.create_task(poll_offsets(viewers, offsets)),
         asyncio.create_task(poll_memory(viewers, memories, arguments.interval)),
     ]
-    readings = asyncio.create_task(
-        device.sample(arguments.interval, int(arguments.duration / arguments.interval) + 1)
-    )
+    intervals = math.ceil(arguments.duration / arguments.interval)
+    readings = asyncio.create_task(device.sample(arguments.duration / intervals, intervals + 1))
     try:
         await asyncio.sleep(arguments.duration)
         for poll in polls:

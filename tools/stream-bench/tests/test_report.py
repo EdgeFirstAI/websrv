@@ -144,12 +144,21 @@ class TargetsTest(unittest.TestCase):
         poor = {**make_result(2, decoded=1000), "scan_rate_hz": None}
         self.assertEqual(verdicts(poor)[name], "missed")
 
+    def test_scans_are_not_all_delivered_if_one_repeat_lost_some(self):
+        name = "Scans decoded in the browser"
+        good = [make_result(2, repeat=repeat) for repeat in (1, 2)]
+        self.assertEqual(verdicts(*good)[name], "met")
+        self.assertEqual(
+            verdicts(*good, make_result(2, repeat=3, decoded=1080))[name], "not decided"
+        )
+
     def test_a_latency_without_the_times_of_every_viewer_is_not_met(self):
         name = "Scan received by websrv to decoded, median"
         self.assertEqual(verdicts(make_result(2))[name], "met")
         few = make_result(2, repeat=2, timed=1000)
+        undecoded = make_result(2, repeat=2, decoded=1)
         none = make_result(2, repeat=2, timed=0, latency_ms=None, clock_uncertainty_ms=None)
-        for incomplete in (few, none):
+        for incomplete in (few, undecoded, none):
             self.assertEqual(verdicts(make_result(2), incomplete)[name], "not decided")
         slow = {"received_to_decoded": spread(90)}
         self.assertEqual(verdicts(make_result(2, latency_ms=slow), none)[name], "missed")
@@ -615,6 +624,23 @@ class MeasureTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(window, ((1, 2.5), (3, 4.5)))
         self.assertEqual(len(tap.messages), 2)
         self.assertEqual(rows["odometry"]["messages"], 1)
+
+    async def test_the_last_device_reading_is_at_the_end(self):
+        taken = []
+
+        class Device:
+            async def sample(self, interval, count):
+                taken.append((interval, count))
+                return {}, []
+
+            async def time_s(self):
+                return 0, 0
+
+        arguments = stream_bench.parse_arguments([*CommandTest.RUN, "--page", "none"])
+        for duration, interval in ((0.1, 0.05), (0.1, 0.06), (0.1, 0.1)):
+            arguments.duration, arguments.interval = duration, interval
+            await stream_bench.measure_pages([], [], Device(), arguments)
+        self.assertEqual(taken, [(0.05, 3), (0.05, 3), (0.1, 2)])
 
 
 class CommandTest(unittest.TestCase):

@@ -184,6 +184,12 @@ class ScansTest(unittest.TestCase):
         self.assertEqual(stalled["scans_behind_range"], [0, 29])
         self.assertEqual(stalled["scans_behind"]["max"], 29)
 
+    def test_scans_behind_counts_a_silence_at_the_start(self):
+        scans = [make_scan(START_MS + 3000 + i * 100, 0) for i in range(20)]
+        stalled = self.summarize(scans, window_ms=5000)
+        self.assertEqual(stalled["scans_behind_range"][0], 0)
+        self.assertGreaterEqual(stalled["scans_behind_range"][1], 29)
+
     def test_scans_behind_has_the_range_of_the_clock_offset(self):
         scans = [make_scan(START_MS + i * 100, 0, arrived=100, decoded=130) for i in range(20)]
         report = make_report(scans, 0)
@@ -366,6 +372,24 @@ class TopicTest(unittest.TestCase):
     def test_a_dropout_lowers_the_rate(self):
         messages = [self.message(START_MS + i * 100) for i in range(101) if not 40 < i < 60]
         self.assertAlmostEqual(analysis.stamp_rate(messages), 8.1)
+
+    def test_a_dropout_after_a_late_message_lowers_the_rate(self):
+        messages = [
+            self.message(
+                START_MS + i * 100, 5999 if i == 40 else max(i * 100, 6000 if i > 40 else 0)
+            )
+            for i in range(101)
+            if not 40 < i < 60
+        ]
+        self.assertAlmostEqual(analysis.stamp_rate(messages), 8.1)
+
+    def test_a_step_forward_does_not_change_the_rate(self):
+        for late in (0, 90):
+            messages = [
+                self.message(START_MS + i * 100 + (5000 if i > 50 else 0), i * 100 + i % 2 * late)
+                for i in range(100)
+            ]
+            self.assertAlmostEqual(analysis.stamp_rate(messages), 10)
 
     def test_silence_at_the_ends_lowers_the_rate(self):
         messages = [self.message(START_MS + i * 100, i * 100) for i in range(101)]

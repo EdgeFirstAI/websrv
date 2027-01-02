@@ -144,6 +144,10 @@ def number(value, unit="", digits=1):
 
 
 def scans_row(results):
+    """Returns the row on the scans that the pages decoded. The medians of the
+    repeats are shown and can miss the target. It is met only if every repeat
+    meets it."""
+    shares = (decoded_share, decoded_share_of_known, decoded_share_with_skips)
     share = median_of(results, decoded_share)
     known = median_of(results, decoded_share_of_known)
     with_skips = median_of(results, decoded_share_with_skips)
@@ -151,7 +155,9 @@ def scans_row(results):
         verdict = NOT_MEASURED
     elif known < 0.99 or (with_skips is not None and with_skips < 0.99):
         verdict = MISSED
-    elif share >= 0.99 and all(result["scan_rate_hz"] for result in results):
+    elif all(result["scan_rate_hz"] for result in results) and all(
+        value is None or value >= 0.99 for read in shares for value in map(read, results)
+    ):
         verdict = MET
     else:
         verdict = UNDECIDED
@@ -181,8 +187,19 @@ def all_timed(results):
     )
 
 
+def all_decoded(results):
+    """Returns whether every viewer decoded at least 99% of the scans that
+    arrived."""
+    return all(
+        scans["decoded"] >= 0.99 * scans["arrived"]
+        for result in results
+        for scans in viewer_scans(result)
+    )
+
+
 def latency_rows(results):
     rows = []
+    complete = all_timed(results) and all_decoded(results)
     for name, statistic, limit in (("median", "median", 50), ("95th percentile", "p95", 100)):
 
         def at_end(sign, statistic=statistic):
@@ -198,7 +215,7 @@ def latency_rows(results):
 
         low, value, high = at_end(-1), at_end(0), at_end(1)
         verdict = judge(high, limit)
-        if (verdict == MISSED and low <= limit) or (verdict == MET and not all_timed(results)):
+        if (verdict == MISSED and low <= limit) or (verdict == MET and not complete):
             verdict = UNDECIDED
         measured = (
             "-" if value is None else f"{value:.1f} ± {max(high - value, value - low):.1f} ms"

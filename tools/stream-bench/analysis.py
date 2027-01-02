@@ -10,6 +10,8 @@ import statistics
 
 NS_PER_MS = 1e6
 MAX_SCANS = 20_000
+# Number of messages after a gap in which the least delayed one is looked for.
+STEP_WINDOW = 20
 """Scans that a page keeps in its report, the newest ones."""
 
 
@@ -73,9 +75,22 @@ def stamp_ms(item):
     return item["sec"] * 1000 + item["nanosec"] / NS_PER_MS
 
 
-def _is_step(stamp_gap, received_gap, period):
-    """Returns whether the stamps moved by much more than time did."""
-    return stamp_gap / 2 - period > received_gap
+def _steps(stamps, received, period):
+    """Returns, for each of `stamps` but the first, whether the stamps jumped
+    there: they went back or stood still, or they moved by much more than time
+    did. The time is that between the least delayed messages on both sides, so
+    that a late message before a gap does not make the gap a jump."""
+    leads = [stamp - moment for stamp, moment in zip(stamps, received)]
+    steps = []
+    before = -math.inf
+    for i in range(1, len(stamps)):
+        before = max(before, leads[i - 1])
+        gap = stamps[i] - stamps[i - 1]
+        jumped = gap < 0 or max(leads[i : i + STEP_WINDOW]) - before > gap / 2 + period
+        if jumped:
+            before = -math.inf
+        steps.append(jumped or gap == 0)
+    return steps
 
 
 def number_slots(stamps_ms, received_ms, period=None):
@@ -93,9 +108,8 @@ def number_slots(stamps_ms, received_ms, period=None):
         return list(range(len(stamps_ms))), period
     period = period or statistics.median(gaps)
     numbers = [0]
-    for i in range(1, len(stamps_ms)):
+    for i, step in enumerate(_steps(stamps_ms, received_ms, period), 1):
         gap = stamps_ms[i] - stamps_ms[i - 1]
-        step = gap <= 0 or _is_step(gap, received_ms[i] - received_ms[i - 1], period)
         numbers.append(numbers[-1] + (1 if step else max(1, round(gap / period))))
     return numbers, period
 
@@ -122,20 +136,26 @@ def _first_from(moments):
     return list(itertools.accumulate(reversed(moments), min))[::-1]
 
 
-def scans_behind(timed, period=None, late=0, every_period=True, ended=None):
+def scans_behind(timed, period=None, late=0, every_period=True, started=None, ended=None):
     """Returns, for each scan, how many scans before it the page had neither
     decoded nor passed over when websrv received it.
 
     `timed` holds the scans that arrived, as `_timed_scans` returns them.
     `late` moves the decoding times by that many times their uncertainty. With
     `every_period`, a period of the sensor without a scan counts as a scan that
-    websrv received and the page did not decode. So does each period between the
-    last scan and `ended`, in milliseconds of the device's clock.
+    websrv received and the page did not decode. So does each period between
+    `started` and the first scan and between the last scan and `ended`, both in
+    milliseconds of the device's clock.
     """
     received, decoded = [], []
     numbers, _ = number_slots(
         [item["stamp"] for item in timed], [item["received"] for item in timed], period
     )
+    if every_period and period and started is not None:
+        first = timed[0]["received"]
+        for step in range(math.floor((first - started) / period), 0, -1):
+            received.append(first - step * period)
+            decoded.append(math.inf)
     for i, item in enumerate(timed):
         if every_period and i:
             steps = numbers[i] - numbers[i - 1]
@@ -280,12 +300,13 @@ def summarize_scans(report, offsets, ended_ms, period=None):
     )
     received = [item["received"] for item in timed]
     summary["websrv_queue"] = spread(queue_depths(received, [item["written"] for item in timed]))
+    started = started_ms + clock.at(started_ms)
     ended = ended_ms + clock.at(ended_ms)
     latest = ended + clock.uncertainty_at(ended_ms)
-    summary["scans_behind"] = spread(scans_behind(timed, period, ended=ended))
+    summary["scans_behind"] = spread(scans_behind(timed, period, started=started, ended=ended))
     summary["scans_behind_range"] = [
         max(scans_behind(timed, period, late=-1, every_period=False)),
-        max(scans_behind(timed, period, late=1, ended=latest)),
+        max(scans_behind(timed, period, late=1, started=started, ended=latest)),
     ]
     summary["unconfirmed_range"] = [max(scans_unconfirmed(timed, late)) for late in (-1, 1)]
     return summary
@@ -354,14 +375,14 @@ def stamp_rate(messages, started_ms=None, ended_ms=None):
     as time in which messages were missing.
     """
     stamped = [m for m in messages if m["sec"] is not None]
-    pairs = [
-        (stamp_ms(b) - stamp_ms(a), b["atMs"] - a["atMs"]) for a, b in zip(stamped, stamped[1:])
-    ]
-    pairs = [pair for pair in pairs if pair[0] > 0]
-    if not pairs:
+    stamps = [stamp_ms(m) for m in stamped]
+    gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+    forward = [gap for gap in gaps if gap > 0]
+    if not forward:
         return None
-    period = statistics.median(gap for gap, _ in pairs)
-    gaps = [gap for gap, received in pairs if not _is_step(gap, received, period)]
+    period = statistics.median(forward)
+    steps = _steps(stamps, [m["atMs"] for m in stamped], period)
+    gaps = [gap for gap, step in zip(gaps, steps) if not step]
     if not gaps:
         return None
     silent = 0

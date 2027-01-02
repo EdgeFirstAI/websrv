@@ -50,7 +50,7 @@ function onText(message, atMs) {
 const isPacked = (view) => view.getUint32(0, false) === 0x5043504b
 const receivedFormat = () => (scans.length > 0 && plainScans === 0 ? 'packed' : 'plain')
 
-// Returns where the points of a little-endian CDR PointCloud2 are.
+// Returns where the points of a little-endian CDR PointCloud2 are, and the byte order of the points.
 function layoutOf(view) {
     let at = 12
     const word = () => {
@@ -73,20 +73,21 @@ function layoutOf(view) {
         at += 1
         word()
     }
+    const littleEndian = view.getUint8(at) === 0
     at += 1
     const pointStep = word()
     const rowStep = word()
     word()
-    return { height, width, pointStep, rowStep, x: at + offsets.x, y: at + offsets.y }
+    return { height, width, littleEndian, pointStep, rowStep, x: at + offsets.x, y: at + offsets.y }
 }
 
 function readPlain(view) {
-    const { height, width, pointStep, rowStep, x, y } = layoutOf(view)
+    const { height, width, littleEndian, pointStep, rowStep, x, y } = layoutOf(view)
     const points = new Float32Array(height * width * 2)
     for (let i = 0; i < height * width; i++) {
         const point = Math.floor(i / width) * rowStep + (i % width) * pointStep
-        points[2 * i] = view.getFloat32(x + point, true)
-        points[2 * i + 1] = view.getFloat32(y + point, true)
+        points[2 * i] = view.getFloat32(x + point, littleEndian)
+        points[2 * i + 1] = view.getFloat32(y + point, littleEndian)
     }
     return points
 }

@@ -540,8 +540,11 @@ impl TopicRelays {
             entry.viewers += 1;
             Some(relay)
         });
-        let relay = running.unwrap_or_else(|| {
-            let relay = Arc::new(Relay::new(realtime_ns));
+        let starts = running.is_none();
+        let relay = running.unwrap_or_else(|| Arc::new(Relay::new(realtime_ns)));
+        relay.set_observer(observer);
+        let viewer = relay.viewer(timing);
+        if starts {
             let stop = shutdown.map_or_else(CancellationToken::new, |token| token.child_token());
             entries.insert(
                 topic.to_string(),
@@ -558,16 +561,14 @@ impl TopicRelays {
                 topic.to_string(),
                 stop,
             ));
-            relay
-        });
-        relay.set_observer(observer);
+        }
         let membership = Membership {
             relays: self.clone(),
             topic: topic.to_string(),
             relay: Arc::downgrade(&relay),
             number: self.joined.fetch_add(1, Ordering::Relaxed) + 1,
         };
-        (relay.viewer(timing), membership)
+        (viewer, membership)
     }
 }
 

@@ -87,6 +87,9 @@ pub fn compress(message: &[u8], level: u8) -> Option<Vec<u8>> {
     }
     let header = u16::from_le_bytes(message.get(6..8)?.try_into().ok()?);
     let (header, mut body) = message.split_at_checked(header.into())?;
+    if header.len() <= FIXED_HEADER {
+        return None;
+    }
     let mut output = Vec::new();
     output.try_reserve(header.len() + body.len() / 4).ok()?;
     output.extend(header);

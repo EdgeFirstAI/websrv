@@ -525,6 +525,11 @@ fn only_a_packed_message_with_a_plain_body_is_compressed() {
     for other in [cdr, &message, &packed[..5], &packed[..7], &packed[..40]] {
         assert!(compress(other, 1).is_none());
     }
+    for length in 0..=FIXED_HEADER as u16 {
+        let mut short = packed.to_vec();
+        short[6..8].copy_from_slice(&length.to_le_bytes());
+        assert!(compress(&short, 1).is_none(), "{length}");
+    }
 }
 
 #[test]

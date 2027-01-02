@@ -7,6 +7,7 @@
 #[allow(dead_code)]
 mod packed_cloud;
 
+use std::mem::MaybeUninit;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use std::{env, fs, io, process};
@@ -91,19 +92,29 @@ fn cpu_time() -> Duration {
 }
 
 /// Returns room for at least 1024 bytes after the end of `output`.
-fn room(output: &mut BytesMut) -> &mut [u8] {
+fn room(output: &mut BytesMut) -> &mut [MaybeUninit<u8>] {
     if output.capacity() - output.len() < 1024 {
         output.reserve(1024);
     }
-    let spare = output.spare_capacity_mut();
-    // SAFETY: The compressors only write to the slice.
-    unsafe { &mut *(spare as *mut [_] as *mut [u8]) }
+    output.spare_capacity_mut()
+}
+
+/// Fills `room` with zeros.
+fn zeroed(room: &mut [MaybeUninit<u8>]) -> &mut [u8] {
+    room.fill(MaybeUninit::new(0));
+    // SAFETY: Every byte has just been initialized.
+    unsafe { &mut *(room as *mut [MaybeUninit<u8>] as *mut [u8]) }
 }
 
 /// A deflate stream, used the way the WebSocket library uses it.
 trait Deflate {
     /// Returns the bytes read, the bytes written and whether it can go on.
-    fn step(&mut self, input: &[u8], output: &mut [u8], flush: bool) -> (usize, usize, bool);
+    fn step(
+        &mut self,
+        input: &[u8],
+        output: &mut [MaybeUninit<u8>],
+        flush: bool,
+    ) -> (usize, usize, bool);
     fn reset(&mut self);
 
     fn message(&mut self, mut input: &[u8], output: &mut BytesMut) -> Bytes {
@@ -127,14 +138,19 @@ trait Deflate {
 struct ZlibRs(Compress);
 
 impl Deflate for ZlibRs {
-    fn step(&mut self, input: &[u8], output: &mut [u8], flush: bool) -> (usize, usize, bool) {
+    fn step(
+        &mut self,
+        input: &[u8],
+        output: &mut [MaybeUninit<u8>],
+        flush: bool,
+    ) -> (usize, usize, bool) {
         let before = (self.0.total_in(), self.0.total_out());
         let flush = if flush {
             FlushCompress::Sync
         } else {
             FlushCompress::Partial
         };
-        let status = self.0.compress(input, output, flush);
+        let status = self.0.compress_uninit(input, output, flush);
         (
             (self.0.total_in() - before.0) as usize,
             (self.0.total_out() - before.1) as usize,
@@ -150,12 +166,18 @@ impl Deflate for ZlibRs {
 struct Miniz(Box<CompressorOxide>);
 
 impl Deflate for Miniz {
-    fn step(&mut self, input: &[u8], output: &mut [u8], flush: bool) -> (usize, usize, bool) {
+    fn step(
+        &mut self,
+        input: &[u8],
+        output: &mut [MaybeUninit<u8>],
+        flush: bool,
+    ) -> (usize, usize, bool) {
         let flush = if flush {
             MZFlush::Sync
         } else {
             MZFlush::Partial
         };
+        let output = zeroed(output);
         let result = miniz_oxide::deflate::stream::deflate(&mut self.0, input, output, flush);
         (
             result.bytes_consumed,

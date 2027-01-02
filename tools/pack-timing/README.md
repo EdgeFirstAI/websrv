@@ -40,7 +40,7 @@ The output is a Markdown table. Times are CPU time of the one thread, so other p
 |---|---|
 | `Pack, scalar` and `Pack, NEON` | Packing alone |
 | `zlib-rs level L, window W` | Deflating packed scans as one WebSocket connection does, with a window of 2^W bytes |
-| `miniz_oxide level L` | The same with the other deflate implementation, whose window is always 32 kB |
+| `miniz_oxide level L` | The same with the other deflate implementation, whose window is always 32 kB. Its times include filling the output buffer with zeros |
 | `nothing carried` | The compressor starts afresh for each scan |
 | `As websrv, level 1` | Compressing the packed scans with websrv's own code, which it does once for all viewers |
 | `zstd level 1` | Compressing each packed scan on its own with zstd |

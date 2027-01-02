@@ -52,7 +52,8 @@ use edgefirst_websrv::{
         UploadContext, UploadManager,
     },
     websocket::{
-        websocket_handler, websocket_handler_errors, Broadcast, MessageStream, WebSocketContext,
+        websocket_handler, websocket_handler_errors, Broadcast, MessageStream, TopicRelays,
+        WebSocketContext,
     },
 };
 
@@ -67,6 +68,7 @@ pub struct ServerContext {
     pub upload_manager: Arc<UploadManager>,
     pub upload_progress_stream: Arc<MessageStream>,
     pub zenoh_session: zenoh::Session,
+    pub topic_relays: Arc<TopicRelays>,
     pub shutdown_coordinator: ShutdownCoordinator,
     pub process: Mutex<Option<std::process::Child>>,
     pub topic_liveness: Arc<TopicLiveness>,
@@ -131,12 +133,20 @@ impl WebSocketContext for ServerContext {
         &self.zenoh_session
     }
 
+    fn topic_relays(&self) -> &Arc<TopicRelays> {
+        &self.topic_relays
+    }
+
     fn shutdown_token(&self) -> Option<tokio_util::sync::CancellationToken> {
         Some(self.shutdown_coordinator.token())
     }
 
     fn bridge_observer(&self, topic: &str) -> Option<BridgeObserver> {
         self.topic_liveness.bridge(topic)
+    }
+
+    fn packed_compression_level(&self) -> u8 {
+        self.args.packed_compression_level
     }
 }
 
@@ -458,6 +468,7 @@ async fn main() -> anyhow::Result<()> {
         upload_manager: upload_manager.clone(),
         upload_progress_stream: upload_broadcaster,
         zenoh_session: zenoh_session.clone(),
+        topic_relays: Arc::new(TopicRelays::new()),
         shutdown_coordinator: shutdown_coordinator.clone(),
         process: Mutex::new(None),
         topic_liveness,

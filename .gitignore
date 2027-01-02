@@ -10,5 +10,11 @@ env.sh
 
 TODO.md
 
+/results/
+/tools/stream-bench/results/
+/tools/pack-timing/target/
+__pycache__/
+/venv/
+
 docs/superpowers/
 .superpowers/

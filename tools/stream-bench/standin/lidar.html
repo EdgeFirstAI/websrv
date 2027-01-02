@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<!-- Copyright 2026 Au-Zone Technologies Inc. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<meta charset="utf-8">
+<title>Stand-in LiDAR page</title>
+<select id="color-mode"><option value="distance">Distance</option></select>
+<canvas id="view" width="800" height="800"></canvas>
+<script>
+const nowMs = () => performance.timeOrigin + performance.now()
+const INVALID = -32768
+const select = document.getElementById('color-mode')
+const packed = new URLSearchParams(location.search).get('format') === 'packed'
+const canvas = document.getElementById('view').getContext('2d')
+let socket, pending, topic, startedMs, scans, plainScans, frames, longTasks, memory, previousFrame
+let decoding = Promise.resolve()
+let samples = []
+
+function reset() {
+    startedMs = nowMs()
+    scans = []
+    plainScans = 0
+    frames = []
+    longTasks = []
+    memory = []
+    previousFrame = undefined
+}
+
+function sampleMemory() {
+    if (performance.memory) memory.push({ atMs: nowMs(), usedBytes: performance.memory.usedJSHeapSize })
+}
+
+function bestOffset() {
+    if (samples.length === 0) return { deviceMinusPageMs: null, uncertaintyMs: null, samples: 0 }
+    const best = samples.reduce((a, b) => (b.roundTrip < a.roundTrip ? b : a))
+    return { deviceMinusPageMs: best.offset, uncertaintyMs: best.roundTrip / 2, samples: samples.length }
+}
+
+function onText(message, atMs) {
+    if (message.timing) {
+        const { sec, nanosec, received_ns, written_ns } = message.timing
+        const scan = scans.findLast((s) => s.sec === sec && s.nanosec === nanosec)
+        if (scan) Object.assign(scan, { receivedNs: received_ns, writtenNs: written_ns })
+    } else if (message.pong !== undefined) {
+        const offset = message.device_ns / 1e6 - (message.pong + atMs) / 2
+        samples = [...samples, { offset, roundTrip: atMs - message.pong }].slice(-60)
+    }
+}
+
+const isPacked = (view) => view.getUint32(0, false) === 0x5043504b
+const receivedFormat = () => (scans.length > 0 && plainScans === 0 ? 'packed' : 'plain')
+
+// Returns where the points of a little-endian CDR PointCloud2 are, and the byte order of the points.
+function layoutOf(view) {
+    let at = 12
+    const word = () => {
+        at = (at + 3) & ~3
+        at += 4
+        return view.getUint32(at - 4, true)
+    }
+    const text = () => {
+        const length = word()
+        at += length
+        return String.fromCharCode(...new Uint8Array(view.buffer, at - length, length - 1))
+    }
+    text()
+    const height = word()
+    const width = word()
+    const offsets = {}
+    for (let fields = word(); fields > 0; fields--) {
+        const name = text()
+        offsets[name] = word()
+        at += 1
+        word()
+    }
+    const littleEndian = view.getUint8(at) === 0
+    at += 1
+    const pointStep = word()
+    const rowStep = word()
+    word()
+    return { height, width, littleEndian, pointStep, rowStep, x: at + offsets.x, y: at + offsets.y }
+}
+
+function readPlain(view) {
+    const { height, width, littleEndian, pointStep, rowStep, x, y } = layoutOf(view)
+    const points = new Float32Array(height * width * 2)
+    for (let i = 0; i < height * width; i++) {
+        const point = Math.floor(i / width) * rowStep + (i % width) * pointStep
+        points[2 * i] = view.getFloat32(x + point, littleEndian)
+        points[2 * i + 1] = view.getFloat32(y + point, littleEndian)
+    }
+    return points
+}
+
+async function packedBody(buffer, view) {
+    const body = new Uint8Array(buffer, view.getUint16(6, true))
+    if (view.getUint8(5) === 0) return body
+    const stream = new Blob([body]).stream().pipeThrough(new DecompressionStream('deflate-raw'))
+    return new Uint8Array(await new Response(stream).arrayBuffer())
+}
+
+function readPacked(body, view) {
+    const count = view.getUint32(16, true)
+    const metres = view.getUint32(20, true) / 1e6
+    const points = new Float32Array(count * 2)
+    for (let axis = 0; axis < 2; axis++) {
+        let steps = 0
+        for (let i = 0; i < count; i++) {
+            const code = body[2 * axis * count + i] | body[(2 * axis + 1) * count + i] << 8
+            steps = (steps + (code >>> 1 ^ -(code & 1))) << 16 >> 16
+            points[2 * i + axis] = steps === INVALID ? NaN : steps * metres
+        }
+    }
+    return points
+}
+
+function onScan(buffer, arrivedMs, socket) {
+    const view = new DataView(buffer)
+    const at = isPacked(view) ? 8 : 4
+    if (!isPacked(view)) plainScans++
+    const scan = {
+        sec: view.getInt32(at, true), nanosec: view.getUint32(at + 4, true), bytes: buffer.byteLength,
+        receivedNs: null, writtenNs: null, arrivedMs, decodedMs: null, drawnMs: null,
+    }
+    scans.push(scan)
+    decoding = decoding.then(() => decode(scan, buffer, view, socket))
+}
+
+async function decode(scan, buffer, view, socket) {
+    try {
+        const points = isPacked(view) ? readPacked(await packedBody(buffer, view), view) : readPlain(view)
+        scan.decodedMs = nowMs()
+        pending = { scan, points }
+    } catch (error) {
+        console.warn('Skipped a scan that cannot be decoded', error)
+    }
+    if (isPacked(view)) socket.send(JSON.stringify({ ack: { sec: scan.sec, nanosec: scan.nanosec } }))
+}
+
+function onFrame(at) {
+    if (previousFrame !== undefined) frames.push(at - previousFrame)
+    previousFrame = at
+    if (pending) {
+        pending.scan.drawnMs = nowMs()
+        canvas.clearRect(0, 0, 800, 800)
+        for (let i = 0; i < pending.points.length; i += 20) {
+            canvas.fillRect(400 + 30 * pending.points[i], 400 + 30 * pending.points[i + 1], 2, 2)
+        }
+        pending = undefined
+    }
+    requestAnimationFrame(onFrame)
+}
+
+function connect(name) {
+    if (socket) socket.close()
+    if (name !== topic) reset()
+    topic = name
+    socket = new WebSocket(`/api/rt/${name}/?timing=true&${packed ? 'format=packed' : 'compress=false'}`)
+    socket.binaryType = 'arraybuffer'
+    socket.onmessage = ({ data, target }) => {
+        const atMs = nowMs()
+        if (target !== socket) return
+        if (typeof data === 'string') onText(JSON.parse(data), atMs)
+        else onScan(data, atMs, target)
+    }
+}
+
+setTimeout(() => select.add(new Option('Vision Class', 'vision_class')), 300)
+select.addEventListener('change', () => connect(select.value === 'vision_class' ? 'fusion/lidar' : 'lidar/points'))
+setInterval(() => {
+    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ ping: nowMs() }))
+}, 1000)
+setInterval(sampleMemory, 10000)
+new PerformanceObserver((list) => {
+    for (const entry of list.getEntries()) {
+        longTasks.push({ startMs: performance.timeOrigin + entry.startTime, durationMs: entry.duration })
+    }
+}).observe({ entryTypes: ['longtask'] })
+
+reset()
+requestAnimationFrame(onFrame)
+connect('lidar/points')
+window.streamTiming = {
+    reset,
+    report: () => ({
+        version: 1, page: 'lidar', format: receivedFormat(), topic, startedMs, offset: bestOffset(), scans,
+        frames: { count: frames.length, intervalsMs: frames }, longTasks, memory,
+    }),
+}
+</script>
+</html>

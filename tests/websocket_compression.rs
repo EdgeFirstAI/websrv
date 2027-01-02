@@ -16,7 +16,9 @@ use std::task::{Context, Poll};
 
 use axum::routing::get;
 use axum::Router;
-use edgefirst_websrv::websocket::{websocket_handler, MessageStream, WebSocketContext};
+use edgefirst_websrv::websocket::{
+    websocket_handler, MessageStream, TopicRelays, WebSocketContext,
+};
 use futures::StreamExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -27,6 +29,7 @@ use yawc::frame::OpCode;
 struct TestContext {
     err_stream: Arc<MessageStream>,
     zenoh_session: zenoh::Session,
+    topic_relays: Arc<TopicRelays>,
     shutdown: CancellationToken,
 }
 
@@ -37,6 +40,10 @@ impl WebSocketContext for TestContext {
 
     fn zenoh_session(&self) -> &zenoh::Session {
         &self.zenoh_session
+    }
+
+    fn topic_relays(&self) -> &Arc<TopicRelays> {
+        &self.topic_relays
     }
 
     fn shutdown_token(&self) -> Option<CancellationToken> {
@@ -146,6 +153,7 @@ async fn test_websocket_compression_ratio() {
     let ctx = Arc::new(TestContext {
         err_stream: Arc::new(MessageStream::new()),
         zenoh_session: zenoh_session.clone(),
+        topic_relays: Arc::new(TopicRelays::new()),
         shutdown: shutdown.clone(),
     });
 
@@ -278,6 +286,7 @@ async fn test_compress_false_disables_compression() {
     let ctx = Arc::new(TestContext {
         err_stream: Arc::new(MessageStream::new()),
         zenoh_session: zenoh_session.clone(),
+        topic_relays: Arc::new(TopicRelays::new()),
         shutdown: shutdown.clone(),
     });
 

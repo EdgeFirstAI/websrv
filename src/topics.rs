@@ -224,6 +224,8 @@ pub struct TopicObserver {
     nanos_plus_one: AtomicU64,
     bridges: AtomicUsize,
     sampled: AtomicBool,
+    #[cfg(test)]
+    bridge_sightings: AtomicUsize,
 }
 
 impl TopicObserver {
@@ -234,6 +236,8 @@ impl TopicObserver {
             nanos_plus_one: AtomicU64::new(0),
             bridges: AtomicUsize::new(0),
             sampled: AtomicBool::new(false),
+            #[cfg(test)]
+            bridge_sightings: AtomicUsize::new(0),
         }
     }
 
@@ -280,6 +284,14 @@ impl BridgeObserver {
     /// Records a sample forwarded by the bridge now.
     pub fn observe(&self) {
         self.0.observe(Instant::now());
+        #[cfg(test)]
+        self.0.bridge_sightings.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns how many samples the topic's bridges have recorded.
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.0.bridge_sightings.load(Ordering::Relaxed)
     }
 }
 

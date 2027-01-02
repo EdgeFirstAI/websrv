@@ -15,6 +15,7 @@ pub mod envfile;
 pub mod mcap;
 pub mod mcap_timeline;
 pub mod navigation;
+pub mod packed_cloud;
 pub mod recording;
 pub mod services;
 pub mod shutdown;
@@ -37,5 +38,6 @@ pub use upload::{
     UploadTask, UploadTaskInfo,
 };
 pub use websocket::{
-    websocket_handler, websocket_handler_errors, Broadcast, MessageStream, WebSocketContext,
+    websocket_handler, websocket_handler_errors, Broadcast, MessageStream, TopicRelays,
+    WebSocketContext,
 };

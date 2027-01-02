@@ -99,8 +99,10 @@ fn room(output: &mut BytesMut) -> &mut [MaybeUninit<u8>] {
     output.spare_capacity_mut()
 }
 
-/// Fills `room` with zeros.
+/// Returns the first 16 KiB of `room` at most, filled with zeros.
 fn zeroed(room: &mut [MaybeUninit<u8>]) -> &mut [u8] {
+    let length = room.len().min(16 * 1024);
+    let room = &mut room[..length];
     room.fill(MaybeUninit::new(0));
     // SAFETY: Every byte has just been initialized.
     unsafe { &mut *(room as *mut [MaybeUninit<u8>] as *mut [u8]) }

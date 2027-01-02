@@ -429,18 +429,24 @@ struct WaitingScans {
 
 impl WaitingScans {
     /// Takes the waiting cloud of the key that was served least recently, if
-    /// any cloud is waiting.
+    /// any cloud is waiting, and counts the clouds of all keys that were
+    /// replaced.
     fn take(&mut self) -> Option<Scan> {
         let latest = self.latest.borrow_and_update();
         self.places.resize_with(latest.0.len(), Place::default);
-        let (place, latest) = self
-            .places
-            .iter_mut()
-            .zip(&latest.0)
-            .filter(|(place, latest)| place.sequence < latest.sequence)
-            .min_by_key(|(place, _)| place.turn)?;
+        let mut next: Option<(&mut Place, &LatestScan)> = None;
+        for (place, latest) in self.places.iter_mut().zip(&latest.0) {
+            if place.sequence == latest.sequence {
+                continue;
+            }
+            self.skipped += latest.sequence - 1 - place.sequence;
+            place.sequence = latest.sequence - 1;
+            if next.as_ref().is_none_or(|(next, _)| place.turn < next.turn) {
+                next = Some((place, latest));
+            }
+        }
+        let (place, latest) = next?;
         self.turn += 1;
-        self.skipped += latest.sequence - place.sequence - 1;
         *place = Place {
             sequence: latest.sequence,
             turn: self.turn,
@@ -1456,6 +1462,23 @@ mod tests {
         }
         let expected = [0, 101, 2, 103, 4, 105].map(cloud);
         assert_eq!(taken, expected);
+    }
+
+    #[test]
+    fn replaced_scans_of_every_key_are_counted_when_one_is_taken() {
+        let relay = Relay::new(|| 0);
+        let mut viewer = relay.viewer(false);
+        relay.send_scan("a", cloud(1), Some(0));
+        for sec in 101..=104 {
+            relay.send_scan("b", cloud(sec), Some(0));
+        }
+        assert_eq!(viewer.scans.take().unwrap().data, cloud(1));
+        assert_eq!(viewer.scans.skipped, 3);
+        relay.send_scan("b", cloud(105), Some(0));
+        assert_eq!(viewer.scans.take().unwrap().data, cloud(105));
+        assert_eq!(viewer.scans.skipped, 4);
+        assert!(viewer.scans.take().is_none());
+        assert_eq!(viewer.scans.finish(), 4);
     }
 
     #[tokio::test]

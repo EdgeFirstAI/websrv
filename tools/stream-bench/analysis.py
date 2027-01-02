@@ -117,6 +117,11 @@ def queue_depths(received, done):
     ]
 
 
+def _first_from(moments):
+    """Returns, for each moment, the earliest of it and those after it."""
+    return list(itertools.accumulate(reversed(moments), min))[::-1]
+
+
 def scans_behind(timed, period=None, late=0, every_period=True, ended=None):
     """Returns, for each scan, how many scans before it the page had neither
     decoded nor passed over when websrv received it.
@@ -146,8 +151,27 @@ def scans_behind(timed, period=None, late=0, every_period=True, ended=None):
         for step in range(1, math.floor((ended - last) / period) + 1):
             received.append(last + step * period)
             decoded.append(math.inf)
-    passed = list(itertools.accumulate(reversed(decoded), min))[::-1]
-    return queue_depths(received, passed)
+    return queue_depths(received, _first_from(decoded))
+
+
+def scans_unconfirmed(timed, late=0):
+    """Returns, for each scan that arrived, how many scans were written and not
+    confirmed at the moment it was written, itself included.
+
+    A page confirms a scan, and those written before it, when it has decoded it.
+    It also confirms one it could not decode, at a time it doesn't report. With
+    `late` below 0 that is when the scan arrived, otherwise when the next scan
+    was decoded. Takes the same `timed` and `late` as `scans_behind`.
+    """
+    written = [item["written"] for item in timed]
+    confirmed = []
+    for item in timed:
+        done = item["decoded"]
+        if done is None:
+            done = item["arrived"] if late < 0 else math.inf
+        done += late * item["uncertainty"]
+        confirmed.append(max(done, math.nextafter(item["written"], math.inf)))
+    return [depth + 1 for depth in queue_depths(written, _first_from(confirmed))]
 
 
 def _timed_scans(scans, clock):
@@ -191,8 +215,10 @@ def summarize_scans(report, offsets, ended_ms, period=None):
     scan from Zenoh. `scans_behind_range` holds the largest number of scans
     behind if only the scans that arrived count and the page's clock is as early
     as its uncertainty allows, and if every period of the sensor counts and the
-    clock is as late. When the page's record of scans is full, the summary
-    starts at the first scan in it.
+    clock is as late. `unconfirmed_range` holds the largest number of
+    `scans_unconfirmed` with the page's clock, and the confirmation of scans it
+    could not decode, as early and as late as they can be. When the
+    page's record of scans is full, the summary starts at the first scan in it.
     """
     scans = report.get("scans") or []
     if not scans:
@@ -261,12 +287,13 @@ def summarize_scans(report, offsets, ended_ms, period=None):
         max(scans_behind(timed, period, late=-1, every_period=False)),
         max(scans_behind(timed, period, late=1, ended=latest)),
     ]
+    summary["unconfirmed_range"] = [max(scans_unconfirmed(timed, late)) for late in (-1, 1)]
     return summary
 
 
 def summarize_memory(samples):
-    """Returns the medians of the first and the last quarter of the page's
-    memory readings, and the slope of the line that fits them best."""
+    """Returns the medians of the first and the last quarter of the memory
+    readings `samples`, and the slope of the line that fits them best."""
     if len(samples) < 4:
         return None
     used = [sample["usedBytes"] / 1e6 for sample in samples]
@@ -281,9 +308,20 @@ def summarize_memory(samples):
     }
 
 
-def summarize_page(report, offsets, ended_ms, period=None):
+def _covers(samples, window_s):
+    """Returns whether readings reach from the start to the end of `window_s`
+    seconds without a gap, give or take a tenth of it or two readings."""
+    if len(samples) < 2:
+        return False
+    times = [sample["atMs"] / 1000 for sample in samples]
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    allowed = max(window_s / 10, 2 * statistics.median(gaps))
+    return max(*gaps, window_s - (times[-1] - times[0])) <= allowed
+
+
+def summarize_page(report, offsets, ended_ms, period=None, processes=()):
     """Summarizes everything in a page's report. Takes the same as
-    `summarize_scans`."""
+    `summarize_scans`, and the memory readings of the browser's processes."""
     window_s = (ended_ms - report["startedMs"]) / 1000
     frames = report["frames"]
     durations = [task["durationMs"] for task in report["longTasks"]]
@@ -300,6 +338,7 @@ def summarize_page(report, offsets, ended_ms, period=None):
             "max_ms": max(durations, default=0),
         },
         "memory": summarize_memory(report["memory"]),
+        "process_memory": summarize_memory(processes) if _covers(processes, window_s) else None,
     }
 
 

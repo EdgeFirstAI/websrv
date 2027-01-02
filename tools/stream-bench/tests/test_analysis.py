@@ -192,6 +192,70 @@ class ScansTest(unittest.TestCase):
         self.assertEqual(summary["scans_behind"]["max"], 1)
         self.assertEqual(summary["scans_behind_range"], [0, 4])
 
+    def test_unconfirmed_scans_count_the_one_being_written(self):
+        for decoded, expected in ((36, 1), (124, 1), (126, 2), (226, 3)):
+            scans = [make_scan(START_MS + i * 100, 0, decoded=decoded) for i in range(10)]
+            found = analysis.summarize_scans(
+                make_report(scans, 0), [reading(START_MS, 0, 0)], START_MS + 1000
+            )
+            self.assertEqual(found["unconfirmed_range"], [expected, expected])
+
+    def test_a_scan_the_page_could_not_decode_is_confirmed_between_its_arrival_and_the_next(self):
+        for undecoded, arrived, expected in (
+            ((100, 200), 30, [1, 2]),
+            ((100, 101), 30, [1, 3]),
+            ((100, 101), 130, [2, 3]),
+            (range(600), 30, [1, 600]),
+        ):
+            scans = [
+                make_scan(START_MS + i * 100, 0, arrived=arrived, decoded=None)
+                if i in undecoded
+                else make_scan(START_MS + i * 100, 0)
+                for i in range(600)
+            ]
+            found = analysis.summarize_scans(
+                make_report(scans, 0), [reading(START_MS, 0, 0)], START_MS + 60_000
+            )
+            self.assertEqual(found["unconfirmed_range"], expected)
+
+    def test_scans_the_page_rejects_do_not_hide_the_ones_written_ahead(self):
+        for rejects, expected in (
+            (lambda i: False, [4, 4]),
+            (lambda i: i % 50 == 0, [4, 5]),
+            (lambda i: i % 2 == 0, [2, 5]),
+            (lambda i: True, [1, 300]),
+        ):
+            scans = [
+                make_scan(
+                    START_MS + i * 100,
+                    0,
+                    received=0,
+                    written=2,
+                    arrived=5,
+                    decoded=None if rejects(i) else 355,
+                )
+                for i in range(300)
+            ]
+            found = analysis.summarize_scans(
+                make_report(scans, 0), [reading(START_MS, 0)], START_MS + 30_000
+            )
+            self.assertEqual(found["unconfirmed_range"], expected)
+
+    def test_a_confirmation_covers_the_scans_written_before(self):
+        decoded = [36, 36, 36, 400, 36, 126, 126, 126]
+        scans = [make_scan(START_MS + i * 100, 0, decoded=ms) for i, ms in enumerate(decoded)]
+        found = analysis.summarize_scans(
+            make_report(scans, 0), [reading(START_MS, 0, 0)], START_MS + 1000
+        )
+        self.assertEqual(found["unconfirmed_range"], [2, 2])
+
+    def test_unconfirmed_scans_have_the_range_of_the_clock_offset(self):
+        scans = [make_scan(START_MS + i * 100, 0, decoded=120) for i in range(10)]
+        found = analysis.summarize_scans(
+            make_report(scans, 0), [reading(START_MS, 0, 10)], START_MS + 1000
+        )
+        self.assertEqual(found["unconfirmed_range"], [1, 2])
+
     def test_a_full_record_counts_from_its_first_scan(self):
         capped = analysis.MAX_SCANS
         self.addCleanup(setattr, analysis, "MAX_SCANS", capped)
@@ -268,6 +332,21 @@ class PageTest(unittest.TestCase):
         self.assertAlmostEqual(summary["memory"]["first_mb"], 51)
         self.assertAlmostEqual(summary["memory"]["last_mb"], 61)
         self.assertAlmostEqual(summary["memory"]["minutes"], 2)
+
+    def test_the_memory_of_the_processes_needs_readings_of_the_whole_run(self):
+        readings = [{"atMs": i * 5000, "usedBytes": 50e6} for i in range(361)]
+        for taken, expected in (
+            (readings, True),
+            (readings[::3], True),
+            (readings[:12], False),
+            (readings[-12:], False),
+            (readings[:100] + readings[-100:], False),
+            ([], False),
+        ):
+            report = make_report([], 0)
+            ended_ms = report["startedMs"] + 1_801_000
+            summary = analysis.summarize_page(report, [], ended_ms, None, taken)
+            self.assertEqual(summary["process_memory"] is not None, expected)
 
 
 class TopicTest(unittest.TestCase):

@@ -13,7 +13,8 @@ from pathlib import Path
 
 from websockets.asyncio.client import connect
 
-HERE = Path(__file__).parent
+import browser_memory
+
 START_TIMEOUT_S = 30
 PAGE_TIMEOUT_S = 30
 CALL_TIMEOUT_S = 60
@@ -161,12 +162,11 @@ class Viewer:
         except TimeoutError:
             raise PageError(failure) from None
 
-    async def open(self, url, needs_scans, color_mode=None):
+    async def open(self, url, color_mode=None):
         """Opens `url` and gets it ready to be measured.
 
         `color_mode` is chosen on the page's colour list once it is offered.
-        A page that does not provide `window.streamTiming` gets one without
-        scans, unless `needs_scans` is set.
+        Raises PageError if the page does not provide `window.streamTiming`.
         """
         answer = await self._call("Page.navigate", url=url)
         if "errorText" in answer:
@@ -178,16 +178,14 @@ class Viewer:
         status = await self.evaluate("performance.getEntriesByType('navigation')[0].responseStatus")
         if status and status >= 400:
             raise PageError(f"{url} answered {status}")
-        if needs_scans:
-            await self._wait_for(
-                "Boolean(window.streamTiming)", f"{url} does not provide window.streamTiming"
-            )
+        await self._wait_for(
+            "Boolean(window.streamTiming)", f"{url} does not provide window.streamTiming"
+        )
         if color_mode:
             await self._wait_for(
                 SELECT_COLOR_MODE % {"mode": json.dumps(color_mode)},
                 f"{url} does not offer the colour mode {color_mode}",
             )
-        await self.evaluate((HERE / "page_probe.js").read_text())
 
     async def describe(self):
         """Returns the browser's version, graphics and window size."""
@@ -212,6 +210,11 @@ class Viewer:
             " ? { ...offset, atMs: performance.timeOrigin + performance.now() } : null)"
             "(window.streamTiming.report().offset)"
         )
+
+    async def read_memory(self):
+        """Returns the memory that all processes of this Chrome use, in bytes,
+        or None if it cannot be read."""
+        return await asyncio.to_thread(browser_memory.tree_bytes, self.process.pid)
 
     async def read_report(self):
         """Returns the page's report and the page time when it was taken."""

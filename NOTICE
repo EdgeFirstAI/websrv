@@ -25,6 +25,7 @@ This software contains the following first-level dependencies:
   * mcap 0.25.0 (MIT)
   * memmap 0.7.0 (MIT/Apache-2.0)
   * mime 0.3.17 (MIT OR Apache-2.0)
+  * miniz_oxide 0.9.1 (MIT OR Zlib OR Apache-2.0)
   * percent-encoding 2.3.2 (MIT OR Apache-2.0)
   * pnet 0.35.0 (MIT OR Apache-2.0)
   * rcgen 0.14.10 (MIT OR Apache-2.0)

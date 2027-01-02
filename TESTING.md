@@ -53,6 +53,8 @@ cargo test --test studio_api_client
 - `navigation_goal.rs` - Goal route validation and the messages it publishes on Zenoh
 - `controller_routes.rs` - Controller mode and stop routes and the messages they publish on Zenoh
 - `websocket_timing.rs` - Timing, ping and pong messages of topic connections opened with `timing=true`, and their absence without it
+- `packed_cloud_memory.rs` - Memory that packing a point cloud asks for, also for clouds with too many or overlapping fields
+- `websocket_packed.rs` - Packed point clouds of connections opened with `format=packed`: the messages, their confirmation and their compression
 - `websocket_viewers.rs` - Several clients on one topic: the shared Zenoh subscriber, skipping to the newest point cloud, complete video, and closing. The client that stops reading relies on the kernel keeping the requested 64 KiB socket buffers well below the 2 MiB of a cloud, and on 20 clouds being sent to the other client within the 5 s send timeout
 - `cross_site.rs` - Refusal of state-changing requests and WebSocket upgrades from pages of other sites, on routes and the fallback
 
@@ -217,6 +219,12 @@ source venv/bin/activate
 pip install -r tools/stream-bench/requirements.txt
 python -m unittest discover -s tools/stream-bench/tests -t tools/stream-bench
 ```
+
+## Packed Point Clouds
+
+`tests/fixtures/packed/` holds made-up point clouds and the exact packed message for each. The web UI's decoder is tested with the same files. See its [README](tests/fixtures/packed/README.md) for what each one covers. The files are written by `make.py`, which has its own packing code, so they check the encoder in `src/packed_cloud/` independently.
+
+`cargo test packed_cloud` compares the encoder with the fixtures. The NEON version is only built for aarch64, where the tests also compare it with the scalar one on random clouds; elsewhere those tests are ignored. To test it on another computer with QEMU, or to time it on the device, use [`tools/pack-timing/`](tools/pack-timing/README.md).
 
 ## Troubleshooting
 

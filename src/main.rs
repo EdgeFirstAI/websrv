@@ -144,6 +144,10 @@ impl WebSocketContext for ServerContext {
     fn bridge_observer(&self, topic: &str) -> Option<BridgeObserver> {
         self.topic_liveness.bridge(topic)
     }
+
+    fn packed_compression_level(&self) -> u8 {
+        self.args.packed_compression_level
+    }
 }
 
 impl TopicStatusContext for ServerContext {

@@ -5,6 +5,7 @@
 
 import asyncio
 import contextlib
+import json
 import ssl
 import struct
 import time
@@ -13,6 +14,16 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
 RECONNECT_S = 1.0
+PACKED = b"PCPK"
+POINT_CLOUDS = (
+    "fusion/lidar",
+    "fusion/occupancy",
+    "fusion/radar",
+    "lidar/clusters",
+    "lidar/points",
+    "radar/clusters",
+    "radar/targets",
+)
 
 
 def insecure_tls():
@@ -24,12 +35,21 @@ def insecure_tls():
 
 
 def header_stamp(payload):
-    """Returns (sec, nanosec) of the `std_msgs/Header` that starts a CDR
-    message, or (None, None) if there is none."""
+    """Returns (sec, nanosec) of a packed point cloud or of the
+    `std_msgs/Header` that starts a CDR message, or (None, None) if there is
+    none."""
+    if payload.startswith(PACKED):
+        return struct.unpack_from("<iI", payload, 8) if len(payload) >= 16 else (None, None)
     if len(payload) < 12 or payload[0] != 0 or payload[1] > 1:
         return None, None
     sec, nanosec = struct.unpack_from("<iI" if payload[1] else ">iI", payload, 4)
     return (sec, nanosec) if nanosec < 1_000_000_000 else (None, None)
+
+
+def ack(payload):
+    """Returns the message that confirms a packed point cloud."""
+    sec, nanosec = header_stamp(payload)
+    return json.dumps({"ack": {"sec": sec, "nanosec": nanosec}})
 
 
 class CountingConnection(ClientConnection):
@@ -44,14 +64,20 @@ class CountingConnection(ClientConnection):
 
 
 class TopicTap:
-    """Receives one topic and keeps the size and stamp of each message."""
+    """Receives one topic and keeps the size and stamp of each message.
 
-    def __init__(self, base_url, topic, compress=False):
+    With `packed`, it asks for packed point clouds and confirms each one.
+    `compress` then says whether their bodies are compressed. Use it for topics
+    with point clouds only: websrv compresses no other message on such a
+    connection.
+    """
+
+    def __init__(self, base_url, topic, compress=False, packed=False):
         scheme, host = base_url.split("://", 1)
         self.topic = topic
         self.url = (
             f"{'wss' if scheme == 'https' else 'ws'}://{host.rstrip('/')}/api/rt/{topic}/"
-            f"?compress={str(compress).lower()}"
+            f"?compress={str(compress).lower()}{'&format=packed' if packed else ''}"
         )
         self.compression = "deflate" if compress else None
         self.tls = insecure_tls() if scheme == "https" else None
@@ -87,6 +113,8 @@ class TopicTap:
                     self.connection = connection
                     async for payload in connection:
                         self._record(payload)
+                        if payload[:4] == PACKED:
+                            await connection.send(ack(payload))
             except (OSError, WebSocketException):
                 pass
             finally:

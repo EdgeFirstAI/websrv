@@ -110,14 +110,18 @@ HTTPS_PORT=8443 HTTP_PORT=8080 CERT_DIR=/etc/ssl edgefirst-websrv
 | `--storage-path` | `STORAGE_PATH` | `.` | MCAP storage directory |
 | `--system` | `SYSTEM` | `false` | Run in system mode |
 | `--config-dir` | `CONFIG_DIR` | `/etc/default` | Service configuration directory |
+| `--packed-compression-level` | `PACKED_COMPRESSION_LEVEL` | `1` | Deflate level of packed point clouds, 1 (fastest) to 9 (smallest) |
 
 Run `edgefirst-websrv --help` for full options.
+
+A WebSocket connection to `/api/rt/<topic>?format=packed` gets [packed point clouds](ARCHITECTURE.md#packed-point-clouds) and never uses permessage-deflate, whatever the topic. Ask for it on point cloud topics only: other topics would arrive uncompressed.
 
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) - System design and component overview
 - [TESTING.md](TESTING.md) - Testing guide and procedures
 - [Stream benchmark](tools/stream-bench/README.md) - How to measure point cloud streaming from the device to the browser
+- [Pack timing](tools/pack-timing/README.md) - How to time the packing and compression of recorded point clouds on the device
 - [EdgeFirst Documentation](https://doc.edgefirst.ai/latest/maivin/) - Platform documentation
 
 ## Contributing

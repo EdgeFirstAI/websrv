@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import json
 import struct
 import unittest
 
@@ -13,7 +14,15 @@ def message(sec, nanosec, order="<"):
     return bytes([0, order == "<", 0, 0]) + struct.pack(order + "iI", sec, nanosec) + b"rest"
 
 
+def packed(sec, nanosec):
+    return b"PCPK" + bytes([1, 0, 57, 0]) + struct.pack("<iI", sec, nanosec) + bytes(80)
+
+
 class HeaderStampTest(unittest.TestCase):
+    def test_reads_the_stamp_of_a_packed_cloud(self):
+        self.assertEqual(topics.header_stamp(packed(-5, 7)), (-5, 7))
+        self.assertEqual(topics.header_stamp(packed(-5, 7)[:15]), (None, None))
+
     def test_reads_both_byte_orders(self):
         self.assertEqual(topics.header_stamp(message(-5, 999_999_999)), (-5, 999_999_999))
         self.assertEqual(topics.header_stamp(message(7, 8, ">")), (7, 8))
@@ -41,6 +50,28 @@ class TapTest(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.01)
         self.assertGreaterEqual(tap.disconnects, 2)
         self.assertEqual(tap.messages, [])
+
+    async def test_confirms_packed_clouds_and_no_others(self):
+        paths, answers = [], []
+
+        async def handler(connection):
+            paths.append(connection.request.path)
+            for payload in (message(1, 0), packed(2, 5), "text", packed(3, 6)):
+                await connection.send(payload)
+            async for answer in connection:
+                answers.append(json.loads(answer))
+
+        async with serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            tap = topics.TopicTap(f"http://127.0.0.1:{port}", "fusion/lidar", True, True)
+            async with topics.running([tap]), asyncio.timeout(5):
+                while len(answers) < 2:
+                    await asyncio.sleep(0.01)
+        self.assertEqual(paths, ["/api/rt/fusion/lidar/?compress=true&format=packed"])
+        self.assertEqual([m["sec"] for m in tap.messages], [1, 2, 3])
+        self.assertEqual(
+            answers, [{"ack": {"sec": 2, "nanosec": 5}}, {"ack": {"sec": 3, "nanosec": 6}}]
+        )
 
     async def test_records_and_connects_again(self):
         paths = []

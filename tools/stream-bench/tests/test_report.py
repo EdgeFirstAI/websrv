@@ -146,11 +146,6 @@ class TargetsTest(unittest.TestCase):
         self.assertEqual(found["websrv CPU for the second viewer"], "met")
         self.assertEqual(found["Rate of `odometry`"], "met")
 
-    def test_long_decoding_misses_the_main_thread_target(self):
-        self.assertEqual(
-            verdicts(make_result(2, decode_ms=spread(9)))["Page main thread"], "missed"
-        )
-
     def test_poor_network(self):
         behind = {"scans_behind": spread(3), "scans_behind_range": [3, 4]}
         found = verdicts(make_result(1, "poor", drawn=700, **behind))
@@ -175,8 +170,6 @@ class TargetsTest(unittest.TestCase):
             for i, n in enumerate((1, 2, 40))
         ]
         self.assertEqual(verdicts(*behind)["Scans behind, at most"], "missed")
-        tasks = [make_result(2, repeat=i, decode_ms=spread(n)) for i, n in enumerate((3, 4, 60))]
-        self.assertEqual(verdicts(*tasks)["Page main thread"], "missed")
 
     def test_scans_that_websrv_skipped_miss_the_target(self):
         def row(viewers=2, topic="fusion/lidar", least=90, most=100, **scans):
@@ -231,10 +224,149 @@ class TargetsTest(unittest.TestCase):
     def test_memory_needs_a_long_run(self):
         self.assertEqual(verdicts(make_result(1)), {})
         found = verdicts(make_result(1, duration=1800))
-        self.assertEqual(found, {"Browser memory, last quarter against first": "met"})
+        self.assertEqual(
+            {name.split(",")[0]: verdict for name, verdict in found.items()},
+            {"Memory of the viewer's Chrome processes": "not measured", "Page's own heap": "met"},
+        )
 
     def test_four_viewers_have_no_target(self):
         self.assertEqual(verdicts(make_result(4)), {})
+
+
+def make_packed(viewers=1, sent=9.0, **options):
+    result = make_result(viewers, **{"unconfirmed_range": [1, 2], **options})
+    result["config"]["format"] = "packed"
+    result["device"]["sent_mbit_s"]["eth0"] = sent
+    return result
+
+
+class PackedTest(unittest.TestCase):
+    def test_bandwidth_is_the_size_of_the_messages_as_sent(self):
+        name = "Point cloud for each viewer, as sent"
+        self.assertEqual(verdicts(make_packed(2, mbit_s=9.9))[name], "met")
+        found = verdicts(make_packed(2, mbit_s=10.1))
+        self.assertEqual(found[name], "missed")
+        self.assertNotIn("Point cloud for each viewer, after decompression", found)
+        self.assertNotIn(name, verdicts(make_result(2)))
+
+    def test_traffic_for_a_viewer_needs_a_device_and_a_run_without_viewers(self):
+        idle = make_result(0)
+        idle["device"]["sent_mbit_s"]["eth0"] = 4.0
+        packed = make_packed(2, sent=23.0)
+        for results, others, expected in (
+            ([packed], [idle, packed], 9.5),
+            ([packed], [packed], None),
+            ([{**packed, "local": True}], [idle, packed], None),
+        ):
+            self.assertEqual(report.sent_for_a_viewer(results, report.group(others)), expected)
+
+    def test_traffic_for_a_viewer_is_that_of_the_interface_it_uses(self):
+        idle, packed = make_result(0), make_packed(1)
+        idle["device"]["sent_mbit_s"] = {"lo": 0.0, "eth0": 100.0, "eth1": 0.0}
+        packed["device"]["sent_mbit_s"] = {"lo": 50.0, "eth0": 100.0, "eth1": 10.0, "tun0": 90.0}
+        self.assertEqual(report.sent_for_a_viewer([packed], report.group([idle])), 10)
+
+    def test_no_more_than_two_scans_may_be_unconfirmed(self):
+        name = "Scans written and not decoded, at most"
+        for scans, expected in (
+            ([1, 2], "met"),
+            ([2, 3], "not decided"),
+            ([3, 3], "missed"),
+            (None, "not measured"),
+        ):
+            result = make_packed(1, "poor", unconfirmed_range=scans)
+            if scans is None:
+                del result["viewers"][0]["summary"]["scans"]["unconfirmed_range"]
+            self.assertEqual(verdicts(result)[name], expected)
+        self.assertNotIn(name, verdicts(make_result(1, "poor", unconfirmed_range=[9, 9])))
+
+    def test_a_viewer_without_a_range_leaves_the_target_undecided(self):
+        def without(name):
+            result = make_packed(1, network="poor", repeat=2)
+            del result["viewers"][0]["summary"]["scans"][name]
+            return result
+
+        for row, name in (
+            ("Scans written and not decoded, at most", "unconfirmed_range"),
+            ("Scans behind, at most", "scans_behind_range"),
+        ):
+            known = make_packed(1, network="poor")
+            self.assertEqual(verdicts(known)[row], "met")
+            self.assertEqual(verdicts(known, without(name))[row], "not decided")
+            over = make_packed(1, network="poor", **{name: [3, 4]})
+            self.assertEqual(verdicts(over, without(name))[row], "missed")
+
+    def test_waiting_and_inflating_do_not_count_against_the_main_thread(self):
+        def row(result):
+            groups = report.group([result])
+            rows = report.target_rows([result], groups)
+            return next(row for row in rows if row[0] == "Page main thread")
+
+        slow = {"decode_ms": spread(14)}
+        found = row(make_packed(2, **slow))
+        self.assertEqual(found[3], "not decided")
+        self.assertIn("off the main thread", found[2])
+        self.assertEqual(row(make_packed(2, decode_ms=None))[3], "not measured")
+
+    def test_a_plain_scan_does_not_decide_the_main_thread(self):
+        def row(result):
+            rows = report.target_rows([result], report.group([result]))
+            return next(row for row in rows if row[0] == "Page main thread")
+
+        for page in ("lidar", "navigation"):
+            result = make_result(2, decode_ms=spread(14))
+            result["config"]["page"] = page
+            found = row(result)
+            self.assertEqual(found[3], "not decided")
+            self.assertIn("longest decoding 14.0 ms", found[2])
+            self.assertIn("does not report which thread", found[2])
+
+    def test_viewers_are_compared_in_the_same_form(self):
+        name = "websrv CPU for the second viewer"
+        plain = [make_result(0, cpu=2), make_result(1, cpu=30), make_result(2, cpu=60)]
+        self.assertEqual(verdicts(*plain, make_packed(2, cpu=35))[name], "not measured")
+        found = verdicts(*plain[:2], make_packed(1, cpu=20), make_packed(2, cpu=28))
+        self.assertEqual(found[name], "met")
+
+    def test_the_baseline_may_be_plain(self):
+        now = report.group([make_result(0, cpu=2), make_packed(1, cpu=20), make_packed(2)])
+        before = report.group([make_result(0, cpu=2), make_result(1, cpu=40)])
+        rows = {r[0]: r for r in report.websrv_rows(list(now.values())[2], now, before)}
+        name = "websrv CPU for the first viewer, against the baseline"
+        self.assertEqual(rows[name][3], "met")
+        plain, packed = make_result(1, cpu=40), make_packed(1, cpu=10)
+        for viewed in ([plain, packed], [packed, plain]):
+            before = report.group([make_result(0, cpu=2)])
+            before.update({report.config_key(result): [result] for result in viewed})
+            rows = {r[0]: r for r in report.websrv_rows(list(now.values())[2], now, before)}
+            self.assertEqual(rows[name][3], "missed")
+
+    def test_a_run_that_got_plain_scans_is_not_shown_as_packed(self):
+        warning = "1 runs asked for packed scans"
+        result = {**make_result(1), "requested_format": "packed"}
+        text = report.render([result])
+        self.assertIn(warning, text)
+        self.assertNotIn("page lidar, packed scans", text)
+        self.assertNotIn("_packed_", stream_bench.result_name(result))
+        self.assertNotIn(warning, report.render([{**make_packed(1), "requested_format": "packed"}]))
+        self.assertNotIn(warning, report.render([{**make_result(1), "requested_format": "plain"}]))
+
+    def test_plain_and_packed_are_shown_side_by_side(self):
+        idle = make_result(0, cpu=2)
+        idle["device"]["sent_mbit_s"]["eth0"] = 4.0
+        plain = make_result(1, cpu=12, unconfirmed_range=[4, 6])
+        packed = make_packed(1, cpu=9)
+        text = report.render([idle, plain, packed])
+        self.assertEqual(text.count("## Plain and packed: live, page lidar, 1 viewer"), 1)
+        for row in (
+            "| Sent by the device for each viewer, Mbit/s | 17.0 | 5.0 |",
+            "| websrv CPU above no viewer, % of one core | 10.0 | 7.0 |",
+            "| Scans written and not decoded, most | 4 to 6 | 1 to 2 |",
+        ):
+            self.assertIn(row, text)
+        self.assertIn("packed scans", text)
+        self.assertNotIn("Plain and packed", report.render([idle, plain]))
+        self.assertNotIn("Plain and packed", report.render([packed]))
 
 
 class RenderTest(unittest.TestCase):
@@ -281,7 +413,7 @@ class RenderTest(unittest.TestCase):
 
 
 class PagesTest(unittest.TestCase):
-    PAGE = {"topic": "fusion/lidar", "scans": True}
+    PAGE = {"topic": "fusion/lidar"}
 
     def check(self, topic="fusion/lidar", started=5.0, scans=({},), version=1):
         page_report = {
@@ -299,6 +431,18 @@ class PagesTest(unittest.TestCase):
         with self.assertRaisesRegex(stream_bench.PageError, "lidar/points"):
             self.check(topic="lidar/points")
 
+    def test_only_pages_that_say_so_received_packed_scans(self):
+        packed, plain, silent = {"format": "packed"}, {"format": "plain"}, {}
+        for reports, expected in (
+            ([packed], "packed"),
+            ([packed, packed], "packed"),
+            ([plain], "plain"),
+            ([silent], "plain"),
+            ([packed, silent], "plain"),
+            ([], "plain"),
+        ):
+            self.assertEqual(stream_bench.received_format(reports), expected)
+
     def test_a_report_that_started_again_is_refused(self):
         with self.assertRaisesRegex(stream_bench.PageError, "started again"):
             self.check(started=9.0)
@@ -310,6 +454,95 @@ class PagesTest(unittest.TestCase):
     def test_a_report_without_scans_is_refused(self):
         with self.assertRaisesRegex(stream_bench.PageError, "no scans"):
             self.check(scans=())
+
+
+class BrowserMemoryTest(unittest.TestCase):
+    PROCESSES = "Memory of the viewer's Chrome processes, last quarter against first"
+    HEAP = "Page's own heap, without workers, last quarter against first"
+
+    def result(self, *processes, heap=105):
+        result = make_result(1, duration=1800)
+        viewer = result["viewers"][0]["summary"]
+        viewer["memory"] = {"first_mb": 100, "last_mb": heap}
+        result["viewers"] = [
+            {"summary": {**viewer, **({"process_memory": found} if found else {})}, "report": {}}
+            for found in processes
+        ]
+        return result
+
+    def rows(self, *results):
+        return {row[0]: row for row in report.memory_rows(results)}
+
+    def test_the_processes_decide_when_they_were_measured(self):
+        grown = {"first_mb": 500, "last_mb": 700}
+        rows = self.rows(self.result(grown))
+        self.assertEqual(rows[self.PROCESSES][2:], ("+40.0%", "missed"))
+        self.assertEqual(rows[self.HEAP][1:], ("-", "+5.0%", "for information"))
+        steady = {"first_mb": 500, "last_mb": 510}
+        rows = self.rows(self.result(steady, heap=300))
+        self.assertEqual(rows[self.PROCESSES][3], "met")
+        self.assertEqual(rows[self.HEAP][3], "for information")
+
+    def test_the_heap_decides_when_the_processes_were_not_measured(self):
+        steady = {"first_mb": 500, "last_mb": 510}
+        for results in ([self.result(None)], [self.result(steady), self.result(None)]):
+            rows = self.rows(*results)
+            self.assertEqual(rows[self.PROCESSES][2:], ("-", "not measured"))
+            self.assertEqual(rows[self.HEAP][1:], ("at most 10% more", "+5.0%", "met"))
+
+    def test_both_figures_are_named_in_the_tables(self):
+        text = report.render([self.full()])
+        self.assertIn("| Memory of a viewer's Chrome processes at the end, MB | 700.0 |", text)
+        self.assertIn("| Page's own heap at the end, without workers, MB | 105.0 |", text)
+
+    def full(self):
+        result = make_result(1, duration=1800)
+        summary = result["viewers"][0]["summary"]
+        summary["process_memory"] = {"first_mb": 500, "last_mb": 700}
+        return result
+
+
+class PageTest(unittest.TestCase):
+    def arguments(self, *options):
+        return stream_bench.parse_arguments([*CommandTest.RUN, *options])
+
+    def test_parameters_are_joined_to_those_of_the_path(self):
+        for options, expected in (
+            (["--page", "lidar"], "/lidar?timing=true"),
+            (["--page", "lidar", "--format", "packed"], "/lidar?timing=true&format=packed"),
+            (["--page-path", "/a?layout=3d"], "/a?layout=3d&timing=true"),
+            (["--page-path", "/a?x=1&timing=false#b"], "/a?x=1&timing=true#b"),
+            (["--page-path", "/a?format=x", "--format", "packed"], "/a?timing=true&format=packed"),
+            (["--page-path", "/a?format=packed"], "/a?timing=true"),
+            (["--page-path", "/a?"], "/a?timing=true"),
+        ):
+            arguments = self.arguments(*options)
+            arguments.url = "https://device/"
+            address = stream_bench.page_address(arguments, stream_bench.page_for(arguments))
+            self.assertEqual(address, "https://device" + expected)
+
+    def test_the_navigation_page_shows_its_3d_layout_and_needs_scans(self):
+        arguments = self.arguments("--page", "navigation")
+        page = stream_bench.page_for(arguments)
+        self.assertIn("layout=3d", stream_bench.page_address(arguments, page))
+        found = {"version": 1, "topic": "lidar/points", "startedMs": 5, "scans": []}
+        with self.assertRaisesRegex(stream_bench.PageError, "no scans"):
+            stream_bench.check_page(page, found, 5)
+        for topic in ("lidar/points", "fusion/lidar"):
+            stream_bench.check_page(page, {**found, "topic": topic, "scans": [{}]}, 5)
+
+
+class SurveyTest(unittest.TestCase):
+    def test_only_point_cloud_topics_are_asked_for_packed(self):
+        command = ["topics", "--url", "http://localhost", "/fusion/lidar/", "costmap/costmap"]
+        for options, expected in (
+            ([], ["compress=false", "compress=false"]),
+            (["--compress"], ["compress=true", "compress=true"]),
+            (["--format", "packed"], ["compress=true&format=packed", "compress=false"]),
+        ):
+            arguments = stream_bench.parse_arguments([*command, *options])
+            taps = stream_bench.survey_taps(arguments)
+            self.assertEqual([tap.url.split("?")[1] for tap in taps], expected)
 
 
 class MeasureTest(unittest.IsolatedAsyncioTestCase):
@@ -348,6 +581,12 @@ class CommandTest(unittest.TestCase):
         arguments = stream_bench.parse_arguments([*self.RUN, "--viewers", "0"])
         self.assertEqual(arguments.page, "none")
 
+    def test_a_run_without_viewers_has_no_form(self):
+        packed = [*self.RUN, "--format", "packed"]
+        self.assertEqual(stream_bench.parse_arguments(packed).format, "packed")
+        arguments = stream_bench.parse_arguments([*packed, "--page", "none"])
+        self.assertEqual(arguments.format, "plain")
+
     def test_defaults(self):
         arguments = stream_bench.parse_arguments(self.RUN)
         self.assertEqual((arguments.warmup, arguments.duration, arguments.repeats), (60, 120, 3))
@@ -374,6 +613,8 @@ class CommandTest(unittest.TestCase):
             result = make_result(1)
             name = stream_bench.result_name(result)
             self.assertEqual(name, "2026-12-29-100100_live_lidar_1v_wired_demo_npu_1.json")
+            packed = stream_bench.result_name(make_packed(1))
+            self.assertEqual(packed, "2026-12-29-100100_live_lidar_1v_packed_wired_demo_npu_1.json")
             (path / name).write_text(json.dumps(result))
             self.assertEqual(stream_bench.load_results([path]), [result])
             (path / "other.json").write_text("{}")

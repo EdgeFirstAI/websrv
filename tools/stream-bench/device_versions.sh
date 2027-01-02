@@ -52,6 +52,8 @@ service() {
     elif running=$(readlink "/proc/$pid/exe" 2>/dev/null) && [ -r "/proc/$pid/exe" ]; then
         program=$running
         file=/proc/$pid/exe
+    else
+        state=", program of the running process not readable"
     fi
     if [ -f "$file" ] && [ -r "$file" ]; then
         modified=$(date -u -d "@$(stat -L -c %Y "$file")" '+%Y-%m-%d %H:%M:%S')

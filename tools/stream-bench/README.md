@@ -51,7 +51,7 @@ Check the login and the versions on the device:
 python tools/stream-bench/stream_bench.py versions --ssh torizon@DEVICE
 ```
 
-The tool runs none of the services' programs. It asks systemd for each service's process and program, and gives the start of the program's SHA-256, its size, when it was modified and its path. A service without a running process is `not running`, and one that systemd has no unit for is `not installed`. For a running service it reads the program of the process, if the login may, and otherwise the file that the unit starts. That file can be a newer one than the process runs, so restart a service after replacing its program.
+The tool runs none of the services' programs. It asks systemd for each service's process and program, and gives the start of the program's SHA-256, its size, when it was modified and its path. A service without a running process is `not running`, and one that systemd has no unit for is `not installed`. For a running service it reads the program of the process, if the login may, and otherwise the file that the unit starts, marked `program of the running process not readable`. That file can be a newer one than the process runs, so restart a service after replacing its program.
 
 ## Before a run
 

@@ -37,5 +37,6 @@ pub use upload::{
     UploadTask, UploadTaskInfo,
 };
 pub use websocket::{
-    websocket_handler, websocket_handler_errors, Broadcast, MessageStream, WebSocketContext,
+    websocket_handler, websocket_handler_errors, Broadcast, MessageStream, TopicRelays,
+    WebSocketContext,
 };

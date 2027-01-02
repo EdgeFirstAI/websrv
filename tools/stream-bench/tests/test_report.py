@@ -71,7 +71,8 @@ def make_result(viewers=1, network="wired", duration=120, repeat=1, cpu=10.0, hz
         "lagged_messages": 0,
         "topics": {"odometry": {"hz": hz, "disconnects": 0}},
         "scans_seen": 1200,
-        "viewers": [{"summary": page}] * viewers,
+        "skipped_scans": {},
+        "viewers": [{"summary": page, "report": {"topic": "fusion/lidar"}}] * viewers,
     }
 
 
@@ -177,13 +178,45 @@ class TargetsTest(unittest.TestCase):
         tasks = [make_result(2, repeat=i, decode_ms=spread(n)) for i, n in enumerate((3, 4, 60))]
         self.assertEqual(verdicts(*tasks)["Page main thread"], "missed")
 
-    def test_scans_websrv_skipped_are_named(self):
-        result = make_result(2, slots=1300)
-        result["lagged_messages"] = 90
-        _, _, measured, verdict = report.scans_row([result])
+    def test_scans_that_websrv_skipped_miss_the_target(self):
+        def row(viewers=2, topic="fusion/lidar", least=90, most=100, **scans):
+            result = make_result(viewers, **{"slots": 1300, **scans})
+            result["skipped_scans"] = {
+                topic: {"7": {"least": least, "most": most}, "8": {"least": 0, "most": 0}}
+            }
+            return report.scans_row([result])[2:]
+
+        for viewers in (1, 2):
+            measured, verdict = row(viewers)
+            self.assertEqual(verdict, "missed")
+            self.assertIn("websrv skipped 90 to 100 for one viewer", measured)
+        self.assertEqual(row(least=0)[1], "not decided")
+        self.assertEqual(row(least=5, most=5)[1], "not decided")
+        self.assertEqual(row(slots=1205, least=5, most=5)[1], "met")
+        self.assertEqual(row(1, arrived=1192, decoded=1184, least=8)[1], "missed")
+        self.assertEqual(row(1, slots=1200, least=1200, most=1200)[1], "missed")
+        self.assertEqual(row(1, record_full=True)[1], "not decided")
+        measured, verdict = row(topic="costmap/obstacles")
         self.assertEqual(verdict, "not decided")
-        self.assertIn("websrv skipped 90 messages", measured)
-        self.assertNotIn("websrv skipped", report.scans_row([make_result(2, slots=1300)])[2])
+        self.assertNotIn("websrv skipped", measured)
+
+    def test_skipped_scans_are_unknown_when_the_tool_reads_the_topic_of_the_page(self):
+        result = make_result(1, slots=1300)
+        result["skipped_scans"] = {"fusion/lidar": {"7": {"least": 90, "most": 90}}}
+        self.assertEqual(report.skipped_scans(result, "least"), 90)
+        result["topics"]["/fusion/lidar"] = {"hz": 10.0, "disconnects": 0}
+        self.assertIsNone(report.skipped_scans(result, "least"))
+        self.assertEqual(report.scans_row([result])[3], "not decided")
+
+    def test_results_without_skipped_scans_are_accepted(self):
+        result = make_result(2, slots=1300)
+        for missing in ("absent", None):
+            if missing is None:
+                result["skipped_scans"] = None
+            else:
+                del result["skipped_scans"]
+            self.assertEqual(report.scans_row([result])[3], "not decided")
+            self.assertNotIn("Scans websrv skipped", report.render([result]))
 
     def test_websrv_cpu_against_a_baseline(self):
         name = "websrv CPU for the first viewer, against the baseline"
@@ -282,6 +315,7 @@ class PagesTest(unittest.TestCase):
 class MeasureTest(unittest.IsolatedAsyncioTestCase):
     async def test_messages_after_the_end_do_not_count(self):
         tap = topics.TopicTap("http://localhost", "odometry")
+        times = [0]
 
         class Device:
             async def sample(self, interval, count):
@@ -291,9 +325,14 @@ class MeasureTest(unittest.IsolatedAsyncioTestCase):
                 tap._record(bytes(100))
                 return {}, []
 
+            async def time_s(self):
+                times.append(times[-1] + 1)
+                return times[-1], times[-1] + 0.5
+
         arguments = stream_bench.parse_arguments([*CommandTest.RUN, "--page", "none"])
         arguments.duration = 0.1
-        *_, rows = await stream_bench.measure_pages([], [tap], Device(), arguments)
+        *_, rows, window = await stream_bench.measure_pages([], [tap], Device(), arguments)
+        self.assertEqual(window, ((1, 2.5), (3, 4.5)))
         self.assertEqual(len(tap.messages), 2)
         self.assertEqual(rows["odometry"]["messages"], 1)
 

@@ -23,7 +23,8 @@ It also records:
 | Rates of odometry, costmap, planner and controller | Their own stamps, on one small topic connection each. These connections are open in every run, with or without a viewer |
 | Scans waiting in websrv for each connection | The received and written times of the connection's scans |
 | Bytes waiting in the kernel for each connection | `/proc/net/tcp` on the device |
-| Messages websrv skipped for a slow connection | websrv's journal. The count covers all topics |
+| Scans websrv skipped for each connection | websrv's journal |
+| Messages lost from the full queue of a slow connection | websrv's journal. The count covers all topics that are not point clouds |
 | Frame times, tasks over 50 ms and memory of the page | The page |
 | Bytes of each topic | The `topics` command |
 
@@ -77,7 +78,7 @@ python tools/stream-bench/stream_bench.py run \
   --out results/2026-12-29
 ```
 
-The tool opens the page in a Chrome window with an empty profile, chooses Vision Class on the LiDAR page, warms up for one minute and measures for two, three times over. That takes about ten minutes. It then prints the tables.
+The tool opens the page in a Chrome window with an empty profile, chooses Vision Class on the LiDAR page, warms up for one minute and measures for two, three times over. That takes about ten minutes. It closes the windows after each measurement and prints the tables at the end.
 
 | Option | Meaning |
 |---|---|
@@ -162,7 +163,8 @@ Copy [REPORT-TEMPLATE.md](REPORT-TEMPLATE.md), fill in its first section, and pa
 ## Read the results
 
 - **Published to decoded** is measured from the moment websrv received the scan. The time from the LiDAR to websrv, which includes fusion, is `Stamp to received by websrv`.
-- **Scans decoded** is compared with the number of periods of the LiDAR in the run. A scan that fusion left out, that is missing from the recording, or that Zenoh dropped counts as missing. If only such scans are missing, the target is `not decided`. A scan that websrv skipped for every viewer looks the same. Its log counts skipped messages of all topics together, so the report gives that count beside the result and the target stays `not decided`.
+- **Scans decoded** is compared with the number of periods of the LiDAR in the run. A scan that fusion left out, that is missing from the recording, or that Zenoh dropped counts as missing. If only such scans are missing, the target is `not decided`. A scan that websrv received and skipped for a viewer counts as published: if one viewer did not decode more than 1% of the scans that arrived or were skipped, the target is `missed`, also when the others fill the periods. Skipped scans are left out of the verdict when a page's record of scans was full.
+- **Scans websrv skipped for a viewer** is given for the connection to the page's topic that missed the most, as a range. websrv logs how many point clouds a connection skipped and in how long, at most every 10 s and when the connection closes. The low end adds up the messages that lie within the measurement, and the high end also those that reach over its start or end. The start and the end are known to within the time it takes to read the device's clock around them, and that is part of the range. The verdict uses the low end. The number is not given when `--rate-topics` names the page's topic, because the tool's own connection is then among those counted. The tool reads the journal 6 s after it has closed the pages, so that the last message is in it. A websrv that keeps point clouds in a queue does not log them as skipped scans, but among the messages lost from full queues.
 - **websrv CPU for the first viewer** is the increase over the run with no viewer.
 - **Point cloud for each viewer, after decompression** counts the bytes the page was given. When websrv compresses the topic, fewer crossed the network. The report also gives what the device sent on its busiest interface, for all connections together.
 - **Page main thread** compares the longest decoding of all repeats with 8 ms. Browsers report no task under 50 ms, and drawing is not included, so a short decoding is `not decided`. Record a performance profile in the browser's developer tools to decide it.

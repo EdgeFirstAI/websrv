@@ -11,7 +11,9 @@ use axum::routing::get;
 use axum::Router;
 use edgefirst_schemas::builtin_interfaces::Time;
 use edgefirst_schemas::sensor_msgs::{PointCloud2, PointFieldView};
-use edgefirst_websrv::websocket::{websocket_handler, MessageStream, WebSocketContext};
+use edgefirst_websrv::websocket::{
+    websocket_handler, MessageStream, TopicRelays, WebSocketContext,
+};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,6 +33,7 @@ const PROBE: &[u8] = b"probe";
 struct TestContext {
     err_stream: Arc<MessageStream>,
     zenoh_session: zenoh::Session,
+    topic_relays: Arc<TopicRelays>,
 }
 
 impl WebSocketContext for TestContext {
@@ -40,6 +43,10 @@ impl WebSocketContext for TestContext {
 
     fn zenoh_session(&self) -> &zenoh::Session {
         &self.zenoh_session
+    }
+
+    fn topic_relays(&self) -> &Arc<TopicRelays> {
+        &self.topic_relays
     }
 
     fn shutdown_token(&self) -> Option<CancellationToken> {
@@ -64,6 +71,7 @@ async fn serve() -> (SocketAddr, zenoh::Session) {
         .with_state(Arc::new(TestContext {
             err_stream: Arc::new(MessageStream::new()),
             zenoh_session: session.clone(),
+            topic_relays: Arc::new(TopicRelays::new()),
         }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -189,8 +197,6 @@ async fn assert_plain_connection(topic_and_query: &str) {
     for payload in &scans {
         connection.send_text(r#"{"ping":1.5}"#).await;
         connection.publish(SCAN_TOPIC, payload, CLOUD_SCHEMA).await;
-    }
-    for payload in &scans {
         assert_eq!(connection.next().await, Message::binary(payload.clone()));
     }
     connection.assert_quiet().await;
@@ -217,8 +223,6 @@ async fn each_scan_is_followed_by_its_timing() {
         connection
             .publish(SCAN_TOPIC, &scan(sec, nanosec), CLOUD_SCHEMA)
             .await;
-    }
-    for &(sec, nanosec) in &stamps {
         assert_eq!(
             connection.next().await,
             Message::binary(scan(sec, nanosec)),
@@ -370,9 +374,9 @@ async fn a_scan_skipped_on_a_slow_connection_has_no_timing() {
     connection.assert_quiet().await;
 }
 
-/// Opens `path` with permessage-deflate offered, publishes `payloads` to
-/// `topic`, and returns the response head and the first bytes received after
-/// it, as many as uncompressed frames of `payloads` take.
+/// Opens `path` with permessage-deflate offered and publishes `payloads` to
+/// `topic` one by one. Returns the response head and the bytes received after
+/// each payload, at most as many as an uncompressed frame of it takes.
 async fn raw_exchange(path: &str, topic: &str, payloads: &[Vec<u8>]) -> (String, Vec<u8>) {
     let (addr, session) = serve().await;
     let mut socket = TcpStream::connect(addr).await.unwrap();
@@ -395,24 +399,23 @@ async fn raw_exchange(path: &str, topic: &str, payloads: &[Vec<u8>]) -> (String,
     })
     .await
     .expect("the topic was never subscribed to");
+    let mut received = Vec::new();
     for payload in payloads {
         publisher
             .put(payload.clone())
             .encoding(Encoding::APPLICATION_CDR.with_schema(CLOUD_SCHEMA))
             .await
             .unwrap();
-    }
-
-    let expected: usize = payloads.iter().map(|payload| payload.len() + 4).sum();
-    let mut received = vec![0; expected];
-    let mut length = 0;
-    while length < expected {
-        match tokio::time::timeout(QUIET_PERIOD, socket.read(&mut received[length..])).await {
-            Ok(Ok(count)) if count > 0 => length += count,
-            _ => break,
+        let mut frame = vec![0; payload.len() + 4];
+        let mut length = 0;
+        while length < frame.len() {
+            match tokio::time::timeout(QUIET_PERIOD, socket.read(&mut frame[length..])).await {
+                Ok(Ok(count)) if count > 0 => length += count,
+                _ => break,
+            }
         }
+        received.extend_from_slice(&frame[..length]);
     }
-    received.truncate(length);
     (String::from_utf8(head).unwrap().to_lowercase(), received)
 }
 

@@ -91,26 +91,19 @@ Central application context shared across all request handlers via axum's `State
 **Fields**:
 - `args: Args` - Command-line configuration (docroot, storage path, Zenoh topics, mode)
 - `err_stream: Arc<MessageStream>` - WebSocket broadcaster for error/dropped frame notifications
+- `topic_relays: Arc<TopicRelays>` - Zenoh subscribers shared by the connections to `/api/rt`
 - `err_count: AtomicI64` - Thread-safe frame drop counter
 - `upload_manager: Arc<UploadManager>` - Studio upload orchestration
 
 #### MessageStream
-**Location**: `main.rs` - struct MessageStream
+**Location**: `websocket.rs` - struct MessageStream
 
-Generic WebSocket broadcast infrastructure using the observer pattern.
+Broadcasts messages that websrv produces itself, such as upload progress on `/ws/uploads`, to every connected client. It wraps a `tokio::sync::broadcast` channel of 64 messages: `subscribe()` returns a receiver of the messages sent from then on, and `broadcast()` never waits for a client.
 
-**Responsibilities**:
-- Maintain list of connected WebSocket clients (`Vec<Recipient<BroadcastMessage>>`)
-- Broadcast binary messages to all subscribers
-- Handle backpressure (high vs low priority modes)
-- Execute cleanup callbacks on errors
+#### TopicRelays
+**Location**: `websocket.rs` - struct TopicRelays
 
-**Usage Pattern**:
-```
-MessageStream::new(exit_tx, on_error_fn, is_high_priority)
-  .add_client(ws_recipient)
-  .broadcast(BroadcastMessage(bytes))
-```
+Holds one relay for each Zenoh topic that has connections on `/api/rt`. See [Topic Relays](#topic-relays).
 
 #### Upload Manager
 **Location**: `main.rs` - struct UploadManager
@@ -125,92 +118,86 @@ Orchestrates background upload tasks to EdgeFirst Studio with persistent state t
 
 ```mermaid
 graph LR
-    subgraph "Browser"
-        WSClient1[WebSocket Client 1]
-        WSClient2[WebSocket Client 2]
-        WSClient3[WebSocket Client 3]
+    ZenohBus[Zenoh Bus]
+
+    subgraph "WebSrv - one relay per topic"
+        Subscriber[Zenoh subscriber<br/>run_relay task]
+        Queue[Queue<br/>64 messages]
+        Latest[Newest point cloud<br/>of each key]
     end
 
-    subgraph "WebSrv - WebSocket Handlers"
-        WSError[/ws/dropped<br/>Error Stream]
-        WSMask[/api/rt/model/output<br/>High Priority]
-        WSGeneral[/api/rt/...*<br/>Low Priority]
-        WSMCAP[/mcap/<br/>File Browser]
+    subgraph "WebSrv - one task per connection"
+        Conn1[Connection 1]
+        Conn2[Connection 2]
     end
 
-    subgraph "Message Streams"
-        ErrStream[Error MessageStream]
-        VideoStream1[Video MessageStream<br/>Capacity: 16]
-        VideoStream2[Data MessageStream<br/>Capacity: 1]
-        MCAPStream[MCAP List Stream]
+    subgraph "Browsers"
+        Client1[Client 1]
+        Client2[Client 2]
     end
 
-    subgraph "Data Sources"
-        ZenohThread1[Zenoh Listener Thread]
-        ZenohThread2[Zenoh Listener Thread]
-        FileScanner[Directory Scanner]
-    end
-
-    WSClient1 --> WSError
-    WSClient2 --> WSMask
-    WSClient3 --> WSGeneral
-
-    WSError --> ErrStream
-    WSMask --> VideoStream1
-    WSGeneral --> VideoStream2
-    WSMCAP --> MCAPStream
-
-    VideoStream1 --> ZenohThread1
-    VideoStream2 --> ZenohThread2
-    MCAPStream --> FileScanner
-
-    ErrStream -.-> |Frame drops| WSClient1
-    VideoStream1 -.-> |Binary frames| WSClient2
-    VideoStream2 -.-> |Binary frames| WSClient3
+    ZenohBus --> Subscriber
+    Subscriber --> |Video and other topics| Queue
+    Subscriber --> |Point clouds| Latest
+    Queue --> Conn1
+    Queue --> Conn2
+    Latest --> Conn1
+    Latest --> Conn2
+    Conn1 --> Client1
+    Conn2 --> Client2
 ```
 
 **WebSocket Handlers**:
 
-| Endpoint | Priority | Capacity | Purpose | Handler Function |
-|----------|----------|----------|---------|------------------|
-| `/ws/dropped` | Normal | 1 | Error/dropped frame notifications | `websocket_handler_errors` |
-| `/api/rt/{*topic}` | High / Low | 16 / 1 | Zenoh topics (H.264, model, sensors) | `websocket_handler` |
-| `/mcap/` | Normal | Default | MCAP file list updates | `mcap_websocket_handler` |
+| Endpoint | Source | Purpose | Handler Function |
+|----------|--------|---------|------------------|
+| `/api/rt/{*topic}` | The topic's relay | Zenoh topics (H.264, model, sensors) | `websocket_handler` |
+| `/ws/dropped` | `err_stream` | Error/dropped frame notifications | `websocket_handler_errors` |
+| `/ws/uploads` | `upload_progress_stream` | Upload progress | `websocket_handler_uploads` |
 
-**Priority Modes**:
-- **High Priority**: Uses `do_send()` (mailbox capacity 16) - never drops frames, may apply backpressure
-- **Low Priority**: Uses `try_send()` (mailbox capacity 1) - drops frames on overflow, increments error counter
+Every connection gets a ping each 30 s, and is dropped when it does not take a message within 5 s.
 
-### Zenoh Integration
+### Topic Relays
 
 ```mermaid
 sequenceDiagram
-    participant Browser
-    participant AxumWS as axum WebSocket Handler
-    participant Stream as MessageStream (broadcast)
-    participant Zenoh as Zenoh Listener Task
+    participant A as Client A
+    participant B as Client B
+    participant WebSrv as TopicRelays
+    participant Relay as run_relay task
     participant ZenohBus as Zenoh Bus
 
-    Browser->>+AxumWS: WebSocket Connect /api/rt/camera/h264
-    AxumWS->>Stream: Create MessageStream
-    AxumWS->>Stream: Subscribe to broadcast channel
-    AxumWS->>Zenoh: Spawn tokio task with topic
+    A->>WebSrv: Connect /api/rt/fusion/lidar
+    WebSrv->>Relay: Start
+    Relay->>ZenohBus: declare_subscriber("fusion/lidar")
+    B->>WebSrv: Connect /api/rt/fusion/lidar
+    Note over WebSrv: Second viewer of the running relay
 
-    activate Zenoh
-    Zenoh->>ZenohBus: declare_subscriber("camera/h264")
-
-    loop Real-time streaming
-        ZenohBus-->>Zenoh: Sample data
-        Zenoh->>Stream: broadcast(Binary(data))
-        Stream->>AxumWS: recv() from broadcast channel
-        AxumWS-->>Browser: Binary WebSocket frame
+    loop Each sample
+        ZenohBus-->>Relay: Sample
+        Relay-->>A: Payload, by reference
+        Relay-->>B: Payload, by reference
     end
 
-    Browser->>AxumWS: WebSocket Close frame
-    AxumWS->>Zenoh: shutdown_tx.send(())
-    Zenoh->>ZenohBus: undeclare()
-    deactivate Zenoh
+    A->>WebSrv: Close
+    B->>WebSrv: Close
+    WebSrv->>Relay: Stop
+    Relay->>ZenohBus: undeclare()
 ```
+
+**One subscriber per topic.** The first connection to a topic starts its relay, and the connections that follow share it. `TopicRelays::join` counts the viewers under one lock, and the count goes down when the connection's `Membership` is dropped. The last one to leave removes the relay from the set and stops it, so a connection that arrives at that moment starts a new relay with its own subscriber. The relay copies each payload out of Zenoh once, and all connections write from that copy. It records the sample once for [Topic Availability](#topic-availability).
+
+**Point clouds: the newest wins.** A point cloud is a sample whose Zenoh encoding names the schema `sensor_msgs/msg/PointCloud2`, whatever its topic is called. A connection has the cloud being written and at most one waiting for each Zenoh key. A newer cloud replaces the waiting one of the same key, so a slow client continues with the newest cloud and never gets one older than the last it received. Clouds already handed to the operating system's send buffer are not replaced. A connection to one topic has one key, also for clouds that were published to a wildcard matching it. A path with a wildcard, such as `/api/rt/lidar/*`, can match several: clouds of one key never replace those of another, and keys with a waiting cloud take turns. The first 16 keys that send clouds get a waiting place in the relay (`MAX_SCAN_KEYS`); clouds of any further key go through the queue. A connection counts the clouds that were replaced before it sent them or were still waiting when it ended, and logs them at most every 10 s, and once more when it ends. The message gives the number of the connection, its topic, the count and the time in which they were skipped.
+
+**Every other topic: a queue.** The connection gets every message in order. H.264 depends on it, since a missing frame breaks decoding until the next key frame. A connection may fall 64 messages behind; beyond that it loses the oldest ones, continues with the oldest still queued, and logs how many it lost.
+
+**No connection waits for another.** The relay never waits for a connection. Each connection has its own task, position in the queue and waiting place.
+
+**End of the subscriber.** The relay's task holds the only lasting reference to the sending side. When it ends (declare failure, receive error, shutdown), each connection sends what it still has queued, then the waiting clouds and a Close frame (1001), for which it has 5 s in all, and the client reconnects to a new relay.
+
+In `serve_viewer`, the loop of a connection, the queue, the waiting clouds (`WaitingScans`), client messages and pings are separate branches of one `select!`. The loop writes one message at a time, so a write that takes long holds up all four.
+
+### Zenoh Integration
 
 **Zenoh Configuration** (via `Args`):
 - Mode: peer/client/router (default: peer)
@@ -218,8 +205,6 @@ sequenceDiagram
 - Listen endpoints: local bind addresses
 - Multicast scouting: disabled by default for production
 - Interface: loopback (lo) only
-
-**Function**: `zenoh_listener(video_stream, session, shutdown_rx, global_shutdown, topic, observer, timing)`
 
 ### Stream Timing
 
@@ -232,13 +217,13 @@ A connection to `/api/rt/<topic>` opened with `?timing=true` also carries text m
 | `{"pong":<number>,"device_ns":…}` | To the client | In answer to a ping, with the number as it was sent |
 
 - A point cloud is a sample whose Zenoh encoding names the schema `sensor_msgs/msg/PointCloud2`. Other topics get pongs and no timing. A cloud whose header cannot be read is forwarded without timing.
-- `sec` and `nanosec` are the cloud's `header.stamp`. `received_ns` is when the sample came from Zenoh, and `written_ns` when the write of its binary message returned, never before `received_ns`. A cloud that the connection skipped gets no timing.
+- `sec` and `nanosec` are the cloud's `header.stamp`. `received_ns` is when the sample came from Zenoh, the same for every connection to the topic, and `written_ns` when the write of its binary message returned, never before `received_ns`. A cloud that the connection skipped gets no timing.
 - `received_ns`, `written_ns` and `device_ns` are `CLOCK_REALTIME` in nanoseconds since the Unix epoch, the clock the services stamp with.
 - A client message that is not an object with a number as its only member, `ping`, gets no answer, and neither does one longer than 256 bytes.
 - At most 4 pings a second are answered on a connection. The rest are ignored.
 - The client finds the offset between its clock and the device's from the ping's round trip.
 
-The listener forwards a point cloud on such a connection as `Broadcast::Scan`, which holds the payload, the stamp and `received_ns`. The connection's task writes the payload and then the timing message.
+The relay reads the clock and the stamp once for each cloud, and only while at least one of its connections has `timing=true`. The connection's task writes the payload and then the timing message.
 
 `tools/stream-bench/` uses these messages to measure a cloud's trip from websrv to the screen.
 
@@ -251,7 +236,7 @@ A Zenoh subscriber receives every sample on its key, and the services publish wi
 - At start-up and then every 10 s (`REFRESH`), a background task declares one subscriber per sampled topic, all at once. Each callback only stores the arrival time in an atomic and wakes the task, which undeclares that subscriber at the first sample or when the 2 s `SAMPLE_WINDOW` ends. No subscriber stays declared between cycles, and cycles never overlap. A cycle counts as completed for `last_cycle_ms` only if at least one subscriber could be declared, or if there was nothing to sample. Declare failures are logged on the first occurrence and then at most once a minute, with an info message on recovery.
 - The sampled set starts with `BUILTIN_TOPICS`, the `/api/rt` keys the web UI uses: `camera/h264` and its `tl`/`tr`/`bl`/`br` tiles, `camera/info`, `model/output`, `model/info`, `lidar/points`, `lidar/clusters`, `radar/targets`, `radar/clusters`, `fusion/lidar`, `fusion/radar`, `imu`, `gps`, `tf_static`, and the navigation keys `costmap/costmap`, `costmap/obstacles`, `costmap/status`, `costmap/timing`, `planner/plan`, `planner/corridor`, `planner/status`, `planner/goal` and `planner/timing`. `camera/frame` and `radar/cube` are left out but can be requested.
 - A requested topic outside that list is added and sampled straight away, between cycles, if that sampling can finish before the next cycle is due; otherwise the next cycle covers it, so a full cycle is never delayed. It is dropped 60 s after its last request. Built-in topics never expire. At most 64 topics are sampled; a new request evicts the least recently requested topic.
-- While an `/api/rt/<topic>` WebSocket bridge is open for a sampled topic, every sample it forwards updates the topic's last-seen time with an atomic store, and the cycle skips that topic.
+- While a sampled topic has `/api/rt/<topic>` connections, every sample its relay forwards updates the topic's last-seen time with one atomic store, however many connections there are, and the cycle skips that topic.
 
 Rate and bandwidth metrics are planned once zero-copy shared-memory publishing makes continuous subscription cheap.
 
@@ -1273,9 +1258,8 @@ sequenceDiagram
     participant Camera as Camera Hardware
     participant Maivin as Maivin Service
     participant Zenoh as Zenoh Bus
-    participant WebSrv as WebSrv (zenoh_listener)
-    participant Stream as MessageStream
-    participant WS as WebSocket Actor
+    participant Relay as Topic Relay
+    participant WS as Connection Task
     participant Browser as Web Browser
 
     Camera->>Maivin: Raw camera frames
@@ -1284,24 +1268,19 @@ sequenceDiagram
 
     Note over Browser,WS: User opens video page
     Browser->>WS: WebSocket connect /api/rt/camera/h264
-    WS->>Stream: Add client
-    WS->>WebSrv: Spawn zenoh_listener thread
-
-    WebSrv->>Zenoh: declare_subscriber("camera/h264")
+    WS->>Relay: Join, starting the relay if it is the first viewer
+    Relay->>Zenoh: declare_subscriber("camera/h264")
 
     loop Real-time streaming
-        Zenoh-->>WebSrv: H.264 frame data
-        WebSrv->>WebSrv: Drain pending messages
-        WebSrv->>WebSrv: Take latest frame only
-        WebSrv->>Stream: broadcast(BroadcastMessage)
-        Stream->>WS: Forward to Actor
+        Zenoh-->>Relay: H.264 frame data
+        Relay->>WS: Queue the frame
         WS->>Browser: Binary WebSocket frame
         Browser->>Browser: Decode & display
     end
 
     Browser->>WS: Close WebSocket
-    WS->>WebSrv: Send STOP signal
-    WebSrv->>Zenoh: undeclare() & close()
+    WS->>Relay: Leave
+    Relay->>Zenoh: undeclare() after the last viewer
 ```
 
 ### MCAP Recording to Upload
@@ -1372,16 +1351,15 @@ sequenceDiagram
 
 **WebSocket Efficiency**:
 - Binary frames via yawc with permessage-deflate compression
-- tokio::sync::broadcast channels for fan-out to subscribers
+- One Zenoh subscriber and one copy of each payload per topic, shared by all its connections
+- Slow clients skip to the newest point cloud, and have a queue of 64 messages on other topics (see [Topic Relays](#topic-relays))
 - Per-client send timeouts and ping/pong keepalive
-- Backpressure handling via `RecvError::Lagged` on receiver side
-- A connection's Zenoh listener holds the only sender of its broadcast channel, so when the listener ends (declare failure, receive error, shutdown) the receiver sees `Closed` and the server sends a Close frame (1001) for the client to reconnect with a new subscriber
 
 **Concurrency**:
 - 8-worker Tokio runtime (`worker_threads = 8`)
 - Multi-threaded HTTP server (axum with hyper)
-- Arc-based shared state with broadcast channels
-- Async tokio tasks for Zenoh listeners
+- Arc-based shared state with broadcast and watch channels
+- One async tokio task per topic relay and one per connection
 
 **MCAP Handling**:
 - Memory-mapped file access for zero-copy reads
@@ -1390,12 +1368,12 @@ sequenceDiagram
 
 **Connection Pooling**:
 - WebSocket connection reuse for persistent streams
-- Zenoh session pooling (one session per subscriber thread)
+- One Zenoh session shared by all subscribers and publishers
 
 ### Resource Usage
 
 **Memory**:
-- WebSocket mailboxes: 1-16 messages × frame size
+- Topic connections: for each requested topic, the newest point cloud of each of up to 16 keys and up to 64 queued messages, shared by its connections; in addition the message each connection is writing
 - MCAP memory maps: Shared read-only mapping (minimal overhead)
 - Upload task registry: HashMap with task metadata only (not MCAP contents)
 
@@ -1687,7 +1665,7 @@ For a system integrator deploying websrv on a new platform:
 | File | Primary Responsibilities |
 |------|-------------------------|
 | `src/main.rs` | HTTP server, WebSocket handlers, API endpoints, Upload Manager |
-| `src/websocket.rs` | Topic connections, Zenoh forwarding, stream timing |
+| `src/websocket.rs` | Topic connections, shared Zenoh subscribers, stream timing |
 | `src/args.rs` | Command-line argument parsing, configuration conversion |
 
 ### External Dependencies

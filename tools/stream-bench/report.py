@@ -78,6 +78,32 @@ def decoded_share_of_known(result):
     return min(scans["decoded"] / result["scans_seen"] for scans in viewer_scans(result))
 
 
+def skipped_scans(result, end):
+    """Returns how many scans of the page's topic websrv skipped for the
+    connection that missed the most. `end` is `least` or `most`, the ends of
+    the range in which the number lies. Returns None if that is not known, or if
+    the tool had a connection of its own to that topic."""
+    skipped = result.get("skipped_scans")
+    if skipped is None or not viewer_scans(result):
+        return None
+    topics = {viewer["report"]["topic"] for viewer in result["viewers"]}
+    if topics & {topic.strip("/") for topic in result["topics"]}:
+        return None
+    return max(
+        (counts[end] for topic in topics for counts in skipped.get(topic, {}).values()), default=0
+    )
+
+
+def decoded_share_with_skips(result):
+    """Returns the largest share that the viewer for which websrv skipped the
+    most scans can have decoded of those that arrived or were skipped. Returns
+    None if that is not known, or if a page's record of scans was full."""
+    skipped = skipped_scans(result, "least")
+    if skipped is None or any(scans["record_full"] for scans in viewer_scans(result)):
+        return None
+    return max(scans["decoded"] / (scans["arrived"] + skipped) for scans in viewer_scans(result))
+
+
 def websrv_cpu(result):
     """Returns websrv's CPU use in percent of one core, or None if it was not
     running."""
@@ -97,12 +123,13 @@ def number(value, unit="", digits=1):
 def scans_row(results):
     share = median_of(results, decoded_share)
     known = median_of(results, decoded_share_of_known)
+    with_skips = median_of(results, decoded_share_with_skips)
     if share is None:
         verdict = NOT_MEASURED
+    elif known < 0.99 or (with_skips is not None and with_skips < 0.99):
+        verdict = MISSED
     elif share >= 0.99:
         verdict = MET
-    elif known < 0.99:
-        verdict = MISSED
     else:
         verdict = UNDECIDED
     measured = (
@@ -110,9 +137,10 @@ def scans_row(results):
         if share is None
         else f"{100 * share:.1f}% of the sensor's period, {100 * known:.1f}% of those received"
     )
-    skipped = highest_of(results, lambda r: r["lagged_messages"])
-    if verdict == UNDECIDED and skipped:
-        measured += f"; websrv skipped {skipped} messages, which may include the missing scans"
+    skipped = highest_of(results, lambda r: skipped_scans(r, "most"))
+    if verdict in (MISSED, UNDECIDED) and skipped:
+        least = highest_of(results, lambda r: skipped_scans(r, "least"))
+        measured += f"; websrv skipped {least} to {skipped} for one viewer"
     return "Scans decoded in the browser", "at least 99% of those published", measured, verdict
 
 
@@ -410,7 +438,14 @@ def measurement_rows(results):
             ),
         ),
         (
-            "Messages websrv skipped, all topics",
+            "Scans websrv skipped for a viewer, at least; at most",
+            "; ".join(
+                range_text(results, lambda r, end=end: skipped_scans(r, end), 0)
+                for end in ("least", "most")
+            ),
+        ),
+        (
+            "Messages lost from full queues in websrv, all topics",
             range_text(results, lambda r: r["lagged_messages"], 0),
         ),
         (

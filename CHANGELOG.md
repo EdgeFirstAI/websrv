@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A client of `/api/rt/<topic>` that falls behind on a point cloud continues with the newest one. Each connection holds the cloud being sent and at most one waiting for each Zenoh key, which a newer cloud of that key replaces, instead of a queue of 64 messages. This applies to every message whose Zenoh encoding names the schema `sensor_msgs/msg/PointCloud2`; video and other topics keep their queue. The clouds a connection skipped are counted and logged at most every 10 s and when it closes, with the number of the connection, its topic and the time in which they were skipped. With a wildcard, the first 16 keys that send clouds get a waiting place and further ones use the queue.
+- All clients of a topic share one Zenoh subscriber, declared for the first and undeclared after the last, and one copy of each message, instead of a subscriber and a copy for each client.
+- The log message for a client that overflowed its queue names the connection and its topic and says that it resumes with the oldest message still queued.
 - `POST /api/services/status` reads the state of every requested service from one `systemctl show` process, and asks about a service's alternate name (with or without the `edgefirst-` prefix) only when its own name has no unit. It used to start three or four `systemctl` processes per service; a request for ten services now takes about 0.2 s on the device instead of 1.2 s. The reported states are unchanged for service names; a name with a wildcard that matches an enabled unit now reports `enabled` instead of `unknown`.
 - Obstacle point cloud topics (`costmap/obstacles`, `costmap/obstacles/dynamic`, any topic whose name contains `costmap/obstacles`) are served without permessage-deflate, like LiDAR point clouds. Deflate shrank an obstacle cloud by about a third and was most of the compression time spent on a Navigation page's streams.
 

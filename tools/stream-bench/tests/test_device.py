@@ -103,11 +103,74 @@ class ParseTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             device.summarize(host, samples[:1], 443)
 
-    def test_skipped_messages(self):
-        log = "readable\nWebSocket subscriber lagged by 3 messages, skipping to latest\n"
-        self.assertEqual(device.parse_lagged(log + log.splitlines()[1]), 6)
-        self.assertEqual(device.parse_lagged("readable\n"), 0)
-        self.assertIsNone(device.parse_lagged(""))
+    def test_messages_lost_from_queues(self):
+        log = (
+            "readable\n"
+            "99.5 unit edgefirst-websrv[7]: WebSocket 1 on imu lagged by 2 messages, resuming\n"
+            "100.5 unit edgefirst-websrv[7]: WebSocket 1 on imu lagged by 3 messages, resuming\n"
+            "101.0 unit websrv[7]: WebSocket subscriber lagged by 4 messages, skipping to latest\n"
+        )
+        self.assertEqual(
+            device.parse_skips(log, (100, 100), (200, 200)), {"messages": 7, "scans": {}}
+        )
+        self.assertEqual(
+            device.parse_skips("readable\n", (0, 0), (1, 1)), {"messages": 0, "scans": {}}
+        )
+        self.assertIsNone(device.parse_skips("", (0, 0), (1, 1)))
+
+    def test_skipped_scans_by_topic_and_connection(self):
+        def line(at, connection, topic, count, period):
+            return (
+                f"{at:.6f} unit edgefirst-websrv[7]: [WARN edgefirst_websrv::websocket] "
+                f"WebSocket {connection} on {topic} skipped {count} point clouds "
+                f"in {period:.3f} s, 999 since it opened\n"
+            )
+
+        log = "readable\n" + "".join(
+            [
+                line(99, 7, "fusion/lidar", 1000, 10),
+                line(103, 7, "fusion/lidar", 70, 10),
+                line(113, 7, "fusion/lidar", 97, 10),
+                line(150, 8, "fusion/lidar", 5, 0.2),
+                line(160, 9, "costmap/obstacles", 6, 2),
+                line(205, 7, "fusion/lidar", 40, 10),
+                line(212, 7, "fusion/lidar", 2000, 7),
+            ]
+        )
+        self.assertEqual(
+            device.parse_skips(log, (100, 100), (200, 200)),
+            {
+                "messages": 0,
+                "scans": {
+                    "fusion/lidar": {
+                        "7": {"least": 97, "most": 207},
+                        "8": {"least": 5, "most": 5},
+                    },
+                    "costmap/obstacles": {"9": {"least": 6, "most": 6}},
+                },
+            },
+        )
+
+    def test_the_time_with_and_without_a_fraction(self):
+        exact = 1798578000.25
+        self.assertEqual(device.parse_time("1798578000.250000000\n"), (exact, exact))
+        self.assertEqual(device.parse_time("1798578000.%N\n"), (1798578000, 1798578001))
+
+    def test_skips_near_an_uncertain_start_or_end_are_not_certain(self):
+        line = "{} unit websrv[7]: WebSocket 7 on fusion/lidar skipped 5 point clouds in 1.000 s\n"
+        for written_s, least, most in (
+            (100.5, 0, 0),
+            (102.5, 0, 5),
+            (103.5, 5, 5),
+            (200.5, 0, 5),
+            (202.5, 0, 5),
+            (203.5, 0, 0),
+        ):
+            found = device.parse_skips(
+                "readable\n" + line.format(written_s), (101, 102), (200, 202)
+            )
+            counts = found["scans"].get("fusion/lidar", {}).get("7", {"least": 0, "most": 0})
+            self.assertEqual(counts, {"least": least, "most": most}, written_s)
 
 
 @unittest.skipUnless(os.path.exists("/proc/stat"), "needs Linux")

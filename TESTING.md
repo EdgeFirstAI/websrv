@@ -52,6 +52,7 @@ cargo test --test studio_api_client
 - `studio_api_client.rs` - EdgeFirst Studio API integration
 - `navigation_goal.rs` - Goal route validation and the messages it publishes on Zenoh
 - `controller_routes.rs` - Controller mode and stop routes and the messages they publish on Zenoh
+- `websocket_timing.rs` - Timing, ping and pong messages of topic connections opened with `timing=true`, and their absence without it
 - `cross_site.rs` - Refusal of state-changing requests and WebSocket upgrades from pages of other sites, on routes and the fallback
 
 ## Certificate Testing
@@ -202,6 +203,19 @@ For testing on Maivin devices with mDNS:
 3. **Verify certificate matches hostname**:
    - Certificate CN should be `maivin-XXXX`
    - SANs should include `maivin-XXXX.local`
+
+## Stream Benchmark
+
+`tools/stream-bench/` measures point cloud streaming from a device to a browser. It is run by hand and is not part of CI. See its [README](tools/stream-bench/README.md) for how to make a run, and how to try the tool on one computer without a device.
+
+The tool has its own tests. They need Python 3.11 or later:
+
+```bash
+python3 -m venv venv
+source venv/bin/activate
+pip install -r tools/stream-bench/requirements.txt
+python -m unittest discover -s tools/stream-bench/tests -t tools/stream-bench
+```
 
 ## Troubleshooting
 

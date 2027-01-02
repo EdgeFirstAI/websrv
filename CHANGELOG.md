@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `POST /api/navigation/stop` holds the navigation controller's operator stop and `DELETE /api/navigation/stop` releases it (EDGEAI-3241). websrv publishes a CDR `std_msgs/Bool` on the Zenoh key `controller/stop`, `true` for held, and answers `204`. A body sent with `POST` is not read.
 - `GET /api/topics/status` samples the navigation topics from start-up: `costmap/costmap`, `costmap/obstacles`, `costmap/status`, `costmap/timing`, `planner/plan`, `planner/corridor`, `planner/status`, `planner/goal` and `planner/timing`.
 - edgefirst-schemas 4.2 dependency, which encodes the goal message.
+- `/api/rt/<topic>?timing=true` reports when websrv handled each point cloud. After each message whose Zenoh encoding names the schema `sensor_msgs/msg/PointCloud2`, websrv sends the text message `{"timing":{"sec","nanosec","received_ns","written_ns"}}` with the cloud's stamp and the device times at which it was received from Zenoh and written to the connection. On such a connection, on any topic, `{"ping":<number>}` is answered with `{"pong":<the same number>,"device_ns"}`, at most 4 times a second; text over 256 bytes is ignored. Connections without the parameter are unchanged.
+- `tools/stream-bench/` measures a point cloud's trip from websrv to the screen, with the load on the device and the browser, and compares the results with the streaming targets.
 
 ### Changed
 

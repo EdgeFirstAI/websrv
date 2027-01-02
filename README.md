@@ -117,6 +117,7 @@ Run `edgefirst-websrv --help` for full options.
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) - System design and component overview
 - [TESTING.md](TESTING.md) - Testing guide and procedures
+- [Stream benchmark](tools/stream-bench/README.md) - How to measure point cloud streaming from the device to the browser
 - [EdgeFirst Documentation](https://doc.edgefirst.ai/latest/maivin/) - Platform documentation
 
 ## Contributing

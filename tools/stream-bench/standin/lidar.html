@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<!-- Copyright 2026 Au-Zone Technologies Inc. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<meta charset="utf-8">
+<title>Stand-in LiDAR page</title>
+<select id="color-mode"><option value="distance">Distance</option></select>
+<canvas id="view" width="800" height="800"></canvas>
+<script>
+const nowMs = () => performance.timeOrigin + performance.now()
+const select = document.getElementById('color-mode')
+const canvas = document.getElementById('view').getContext('2d')
+let socket, pending, topic, startedMs, scans, frames, longTasks, memory, previousFrame
+let samples = []
+
+function reset() {
+    startedMs = nowMs()
+    scans = []
+    frames = []
+    longTasks = []
+    memory = []
+    previousFrame = undefined
+}
+
+function sampleMemory() {
+    if (performance.memory) memory.push({ atMs: nowMs(), usedBytes: performance.memory.usedJSHeapSize })
+}
+
+function bestOffset() {
+    if (samples.length === 0) return { deviceMinusPageMs: null, uncertaintyMs: null, samples: 0 }
+    const best = samples.reduce((a, b) => (b.roundTrip < a.roundTrip ? b : a))
+    return { deviceMinusPageMs: best.offset, uncertaintyMs: best.roundTrip / 2, samples: samples.length }
+}
+
+function onText(message, atMs) {
+    if (message.timing) {
+        const { sec, nanosec, received_ns, written_ns } = message.timing
+        const scan = scans.findLast((s) => s.sec === sec && s.nanosec === nanosec)
+        if (scan) Object.assign(scan, { receivedNs: received_ns, writtenNs: written_ns })
+    } else if (message.pong !== undefined) {
+        const offset = message.device_ns / 1e6 - (message.pong + atMs) / 2
+        samples = [...samples, { offset, roundTrip: atMs - message.pong }].slice(-60)
+    }
+}
+
+function onScan(buffer, arrivedMs) {
+    const view = new DataView(buffer)
+    const scan = {
+        sec: view.getInt32(4, true), nanosec: view.getUint32(8, true), bytes: buffer.byteLength,
+        receivedNs: null, writtenNs: null, arrivedMs, decodedMs: null, drawnMs: null,
+    }
+    const step = 16
+    const count = Math.floor((buffer.byteLength - 200) / step)
+    const start = buffer.byteLength - 4 - count * step
+    const points = new Float32Array(count * 2)
+    for (let i = 0; i < count; i++) {
+        points[2 * i] = view.getFloat32(start + i * step, true)
+        points[2 * i + 1] = view.getFloat32(start + i * step + 4, true)
+    }
+    scan.decodedMs = nowMs()
+    scans.push(scan)
+    pending = { scan, points }
+}
+
+function onFrame(at) {
+    if (previousFrame !== undefined) frames.push(at - previousFrame)
+    previousFrame = at
+    if (pending) {
+        pending.scan.drawnMs = nowMs()
+        canvas.clearRect(0, 0, 800, 800)
+        for (let i = 0; i < pending.points.length; i += 20) {
+            canvas.fillRect(400 + 30 * pending.points[i], 400 + 30 * pending.points[i + 1], 2, 2)
+        }
+        pending = undefined
+    }
+    requestAnimationFrame(onFrame)
+}
+
+function connect(name) {
+    if (socket) socket.close()
+    if (name !== topic) reset()
+    topic = name
+    socket = new WebSocket(`/api/rt/${name}/?compress=false&timing=true`)
+    socket.binaryType = 'arraybuffer'
+    socket.onmessage = ({ data, target }) => {
+        const atMs = nowMs()
+        if (target !== socket) return
+        if (typeof data === 'string') onText(JSON.parse(data), atMs)
+        else onScan(data, atMs)
+    }
+}
+
+setTimeout(() => select.add(new Option('Vision Class', 'vision_class')), 300)
+select.addEventListener('change', () => connect(select.value === 'vision_class' ? 'fusion/lidar' : 'lidar/points'))
+setInterval(() => {
+    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ ping: nowMs() }))
+}, 1000)
+setInterval(sampleMemory, 10000)
+new PerformanceObserver((list) => {
+    for (const entry of list.getEntries()) {
+        longTasks.push({ startMs: performance.timeOrigin + entry.startTime, durationMs: entry.duration })
+    }
+}).observe({ entryTypes: ['longtask'] })
+
+reset()
+requestAnimationFrame(onFrame)
+connect('lidar/points')
+window.streamTiming = {
+    reset,
+    report: () => ({
+        version: 1, page: 'lidar', topic, startedMs, offset: bestOffset(), scans,
+        frames: { count: frames.length, intervalsMs: frames }, longTasks, memory,
+    }),
+}
+</script>
+</html>

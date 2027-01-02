@@ -219,7 +219,28 @@ sequenceDiagram
 - Multicast scouting: disabled by default for production
 - Interface: loopback (lo) only
 
-**Function**: `zenoh_listener(video_stream, args, rx, topic)`
+**Function**: `zenoh_listener(video_stream, session, shutdown_rx, global_shutdown, topic, observer, timing)`
+
+### Stream Timing
+
+A connection to `/api/rt/<topic>` opened with `?timing=true` also carries text messages. Every other value of `timing` is ignored. Without `timing=true` a connection carries only the topic's payloads, and text from the client is ignored.
+
+| Message | Direction | When |
+|---|---|---|
+| `{"timing":{"sec":…,"nanosec":…,"received_ns":…,"written_ns":…}}` | To the client | After the binary message of each point cloud, before the next binary message |
+| `{"ping":<number>}` | From the client | At any time |
+| `{"pong":<number>,"device_ns":…}` | To the client | In answer to a ping, with the number as it was sent |
+
+- A point cloud is a sample whose Zenoh encoding names the schema `sensor_msgs/msg/PointCloud2`. Other topics get pongs and no timing. A cloud whose header cannot be read is forwarded without timing.
+- `sec` and `nanosec` are the cloud's `header.stamp`. `received_ns` is when the sample came from Zenoh, and `written_ns` when the write of its binary message returned, never before `received_ns`. A cloud that the connection skipped gets no timing.
+- `received_ns`, `written_ns` and `device_ns` are `CLOCK_REALTIME` in nanoseconds since the Unix epoch, the clock the services stamp with.
+- A client message that is not an object with a number as its only member, `ping`, gets no answer, and neither does one longer than 256 bytes.
+- At most 4 pings a second are answered on a connection. The rest are ignored.
+- The client finds the offset between its clock and the device's from the ping's round trip.
+
+The listener forwards a point cloud on such a connection as `Broadcast::Scan`, which holds the payload, the stamp and `received_ns`. The connection's task writes the payload and then the timing message.
+
+`tools/stream-bench/` uses these messages to measure a cloud's trip from websrv to the screen.
 
 ### Topic Availability
 
@@ -1666,6 +1687,7 @@ For a system integrator deploying websrv on a new platform:
 | File | Primary Responsibilities |
 |------|-------------------------|
 | `src/main.rs` | HTTP server, WebSocket handlers, API endpoints, Upload Manager |
+| `src/websocket.rs` | Topic connections, Zenoh forwarding, stream timing |
 | `src/args.rs` | Command-line argument parsing, configuration conversion |
 
 ### External Dependencies

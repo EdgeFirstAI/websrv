@@ -1,0 +1,346 @@
+# Copyright 2026 Au-Zone Technologies Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Summaries of what a page and the topic connections recorded in one run."""
+
+import bisect
+import itertools
+import math
+import statistics
+
+NS_PER_MS = 1e6
+MAX_SCANS = 20_000
+"""Scans that a page keeps in its report, the newest ones."""
+
+
+def percentile(values, percent):
+    """Returns the nearest-rank percentile of `values`, which must not be empty."""
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(percent / 100 * len(ordered)) - 1)]
+
+
+def spread(values):
+    """Returns the count, minimum, median, 95th percentile and maximum, or None."""
+    if not values:
+        return None
+    return {
+        "count": len(values),
+        "min": min(values),
+        "median": statistics.median(values),
+        "p95": percentile(values, 95),
+        "max": max(values),
+    }
+
+
+class ClockOffset:
+    """Device time minus page time, from readings taken during a run.
+
+    A reading is `{"atMs", "deviceMinusPageMs", "uncertaintyMs"}`, with `atMs`
+    in the page's clock. Between two readings the offset is interpolated, and
+    the larger uncertainty of the two applies.
+    """
+
+    def __init__(self, readings):
+        self.readings = sorted(readings, key=lambda reading: reading["atMs"])
+        if not self.readings:
+            raise ValueError("no clock offset was measured")
+        self._times = [reading["atMs"] for reading in self.readings]
+
+    def _around(self, at_ms):
+        after = bisect.bisect_left(self._times, at_ms)
+        return (
+            self.readings[max(0, after - 1)],
+            self.readings[min(after, len(self.readings) - 1)],
+        )
+
+    def at(self, at_ms):
+        """Returns the offset in milliseconds at the page time `at_ms`."""
+        before, after = self._around(at_ms)
+        span = after["atMs"] - before["atMs"]
+        if span <= 0:
+            return before["deviceMinusPageMs"]
+        share = (at_ms - before["atMs"]) / span
+        change = after["deviceMinusPageMs"] - before["deviceMinusPageMs"]
+        return before["deviceMinusPageMs"] + share * change
+
+    def uncertainty_at(self, at_ms):
+        """Returns the uncertainty in milliseconds at the page time `at_ms`."""
+        return max(reading["uncertaintyMs"] for reading in self._around(at_ms))
+
+
+def stamp_ms(item):
+    """Returns the stamp of a scan or a message in milliseconds."""
+    return item["sec"] * 1000 + item["nanosec"] / NS_PER_MS
+
+
+def _is_step(stamp_gap, received_gap, period):
+    """Returns whether the stamps moved by much more than time did."""
+    return stamp_gap / 2 - period > received_gap
+
+
+def number_slots(stamps_ms, received_ms, period=None):
+    """Numbers the periods of a sensor with a steady period that `stamps_ms`,
+    in order of arrival, fall into. The first is 0.
+
+    `received_ms` holds the time each was received. A step in the stamps that
+    the times of receipt do not show, such as a recording starting over, counts
+    as one period. `period` is in milliseconds; if it is None, it is the median
+    gap between the stamps. Returns the numbers and the period, which is None
+    if it is not given and there are fewer than two stamps.
+    """
+    gaps = [b - a for a, b in zip(stamps_ms, stamps_ms[1:]) if b > a]
+    if not gaps:
+        return list(range(len(stamps_ms))), period
+    period = period or statistics.median(gaps)
+    numbers = [0]
+    for i in range(1, len(stamps_ms)):
+        gap = stamps_ms[i] - stamps_ms[i - 1]
+        step = gap <= 0 or _is_step(gap, received_ms[i] - received_ms[i - 1], period)
+        numbers.append(numbers[-1] + (1 if step else max(1, round(gap / period))))
+    return numbers, period
+
+
+def count_slots(stamps_ms, received_ms, period=None):
+    """Counts the periods of the sensor from the first to the last of
+    `stamps_ms`. Takes and returns the same as `number_slots` otherwise."""
+    numbers, period = number_slots(stamps_ms, received_ms, period)
+    return (numbers[-1] + 1 if numbers else 0), period
+
+
+def queue_depths(received, done):
+    """Returns, for each item, how many items received before it were not done
+    at the moment it was received. Both lists are in the order of receipt."""
+    finished = sorted(done)
+    return [
+        max(0, index - bisect.bisect_right(finished, moment))
+        for index, moment in enumerate(received)
+    ]
+
+
+def scans_behind(timed, period=None, late=0, every_period=True, ended=None):
+    """Returns, for each scan, how many scans before it the page had neither
+    decoded nor passed over when websrv received it.
+
+    `timed` holds the scans that arrived, as `_timed_scans` returns them.
+    `late` moves the decoding times by that many times their uncertainty. With
+    `every_period`, a period of the sensor without a scan counts as a scan that
+    websrv received and the page did not decode. So does each period between the
+    last scan and `ended`, in milliseconds of the device's clock.
+    """
+    received, decoded = [], []
+    numbers, _ = number_slots(
+        [item["stamp"] for item in timed], [item["received"] for item in timed], period
+    )
+    for i, item in enumerate(timed):
+        if every_period and i:
+            steps = numbers[i] - numbers[i - 1]
+            before = timed[i - 1]["received"]
+            for step in range(1, steps):
+                received.append(before + (item["received"] - before) * step / steps)
+                decoded.append(math.inf)
+        received.append(item["received"])
+        done = item["decoded"]
+        decoded.append(math.inf if done is None else done + late * item["uncertainty"])
+    if every_period and period and ended is not None:
+        last = timed[-1]["received"]
+        for step in range(1, math.floor((ended - last) / period) + 1):
+            received.append(last + step * period)
+            decoded.append(math.inf)
+    passed = list(itertools.accumulate(reversed(decoded), min))[::-1]
+    return queue_depths(received, passed)
+
+
+def _timed_scans(scans, clock):
+    """Returns the scans that have a timing message, with every time in
+    milliseconds of the device's clock."""
+    timed = []
+    for scan in scans:
+        if scan.get("receivedNs") is None or scan.get("writtenNs") is None:
+            continue
+        entry = {
+            "stamp": stamp_ms(scan),
+            "received": scan["receivedNs"] / NS_PER_MS,
+            "written": scan["writtenNs"] / NS_PER_MS,
+        }
+        for key in ("arrived", "decoded", "drawn"):
+            value = scan.get(f"{key}Ms")
+            entry[key] = None if value is None else value + clock.at(value)
+        if scan.get("arrivedMs") is not None:
+            entry["uncertainty"] = clock.uncertainty_at(scan["arrivedMs"])
+        timed.append(entry)
+    return timed
+
+
+def _differences(items, start, end):
+    return spread(
+        [
+            item[end] - item[start]
+            for item in items
+            if item.get(start) is not None and item.get(end) is not None
+        ]
+    )
+
+
+def summarize_scans(report, offsets, ended_ms, period=None):
+    """Summarizes the scans of a page's report. Returns None without scans.
+
+    `offsets` are the clock offsets read during the run, as `ClockOffset`
+    takes them. `ended_ms` is when the report was taken, in the page's clock.
+    `period` is the sensor's, in milliseconds, as `number_slots` takes it.
+    Latencies are in milliseconds. `received` is the time websrv received the
+    scan from Zenoh. `scans_behind_range` holds the largest number of scans
+    behind if only the scans that arrived count and the page's clock is as early
+    as its uncertainty allows, and if every period of the sensor counts and the
+    clock is as late. When the page's record of scans is full, the summary
+    starts at the first scan in it.
+    """
+    scans = report.get("scans") or []
+    if not scans:
+        return None
+    arrivals = [scan["arrivedMs"] for scan in scans]
+    record_full = len(scans) >= MAX_SCANS
+    started_ms = arrivals[0] if record_full else report["startedMs"]
+    window_s = (ended_ms - started_ms) / 1000
+    received = [scan.get("receivedNs") for scan in scans]
+    slots, period = count_slots(
+        [stamp_ms(scan) for scan in scans],
+        arrivals if None in received else [ns / NS_PER_MS for ns in received],
+        period,
+    )
+    if period:
+        for quiet in (arrivals[0] - started_ms, ended_ms - arrivals[-1]):
+            slots += max(0, math.floor(quiet / period) - 2)
+    decoded = sum(scan.get("decodedMs") is not None for scan in scans)
+    summary = {
+        "arrived": len(scans),
+        "decoded": decoded,
+        "drawn": sum(scan.get("drawnMs") is not None for scan in scans),
+        "record_full": record_full,
+        "slots": slots,
+        "period_ms": period,
+        "mbit_s": sum(scan["bytes"] for scan in scans) * 8 / 1e6 / window_s,
+        "bytes": spread([scan["bytes"] for scan in scans]),
+        "decode_ms": spread(
+            [
+                scan["decodedMs"] - scan["arrivedMs"]
+                for scan in scans
+                if scan.get("decodedMs") is not None
+            ]
+        ),
+        "timed": 0,
+    }
+    if not offsets:
+        return summary
+
+    clock = ClockOffset(offsets)
+    timed = _timed_scans(scans, clock)
+    summary["timed"] = len(timed)
+    if not timed:
+        return summary
+    summary["clock_uncertainty_ms"] = max(reading["uncertaintyMs"] for reading in offsets)
+    summary["latency_ms"] = {
+        "stamp_to_received": _differences(timed, "stamp", "received"),
+        "received_to_written": _differences(timed, "received", "written"),
+        "written_to_arrived": _differences(timed, "written", "arrived"),
+        "arrived_to_decoded": _differences(timed, "arrived", "decoded"),
+        "decoded_to_drawn": _differences(timed, "decoded", "drawn"),
+        "received_to_decoded": _differences(timed, "received", "decoded"),
+        "stamp_to_drawn": _differences(timed, "stamp", "drawn"),
+    }
+    summary["arrived_before_received"] = sum(
+        item["arrived"] < item["received"] - item["uncertainty"]
+        for item in timed
+        if item["arrived"] is not None
+    )
+    received = [item["received"] for item in timed]
+    summary["websrv_queue"] = spread(queue_depths(received, [item["written"] for item in timed]))
+    ended = ended_ms + clock.at(ended_ms)
+    latest = ended + clock.uncertainty_at(ended_ms)
+    summary["scans_behind"] = spread(scans_behind(timed, period, ended=ended))
+    summary["scans_behind_range"] = [
+        max(scans_behind(timed, period, late=-1, every_period=False)),
+        max(scans_behind(timed, period, late=1, ended=latest)),
+    ]
+    return summary
+
+
+def summarize_memory(samples):
+    """Returns the medians of the first and the last quarter of the page's
+    memory readings, and the slope of the line that fits them best."""
+    if len(samples) < 4:
+        return None
+    used = [sample["usedBytes"] / 1e6 for sample in samples]
+    minutes = [sample["atMs"] / 60000 for sample in samples]
+    quarter = len(used) // 4
+    slope = statistics.linear_regression(minutes, used).slope
+    return {
+        "first_mb": statistics.median(used[:quarter]),
+        "last_mb": statistics.median(used[-quarter:]),
+        "slope_mb_per_min": slope,
+        "minutes": minutes[-1] - minutes[0],
+    }
+
+
+def summarize_page(report, offsets, ended_ms, period=None):
+    """Summarizes everything in a page's report. Takes the same as
+    `summarize_scans`."""
+    window_s = (ended_ms - report["startedMs"]) / 1000
+    frames = report["frames"]
+    durations = [task["durationMs"] for task in report["longTasks"]]
+    return {
+        "window_s": window_s,
+        "scans": summarize_scans(report, offsets, ended_ms, period),
+        "frames": {
+            "per_s": frames["count"] / window_s,
+            "interval_ms": spread(frames["intervalsMs"]),
+        },
+        "long_tasks": {
+            "count": len(durations),
+            "total_ms": sum(durations),
+            "max_ms": max(durations, default=0),
+        },
+        "memory": summarize_memory(report["memory"]),
+    }
+
+
+def stamp_rate(messages, started_ms=None, ended_ms=None):
+    """Returns the messages per second according to their stamps, or None.
+
+    Messages are in order of arrival. A repeated stamp is not a new message,
+    and a step in the stamps is left out. With `started_ms` and `ended_ms`, more
+    than two periods without a message after the start or before the end count
+    as time in which messages were missing.
+    """
+    stamped = [m for m in messages if m["sec"] is not None]
+    pairs = [
+        (stamp_ms(b) - stamp_ms(a), b["atMs"] - a["atMs"]) for a, b in zip(stamped, stamped[1:])
+    ]
+    pairs = [pair for pair in pairs if pair[0] > 0]
+    if not pairs:
+        return None
+    period = statistics.median(gap for gap, _ in pairs)
+    gaps = [gap for gap, received in pairs if not _is_step(gap, received, period)]
+    if not gaps:
+        return None
+    silent = 0
+    if started_ms is not None and ended_ms is not None:
+        for quiet in (stamped[0]["atMs"] - started_ms, ended_ms - stamped[-1]["atMs"]):
+            silent += max(0, math.floor(quiet / period) - 2) * period
+    return 1000 * len(gaps) / (sum(gaps) + silent)
+
+
+def summarize_topic(messages, started_ms, ended_ms):
+    """Summarizes the messages that one topic connection received between
+    `started_ms` and `ended_ms`, in the clock of their `atMs`.
+
+    A message is `{"atMs", "bytes", "sec", "nanosec"}`, with None for a stamp
+    that could not be read. `hz` comes from the stamps, `messages_per_s` from
+    the number received.
+    """
+    window_s = (ended_ms - started_ms) / 1000
+    return {
+        "messages": len(messages),
+        "hz": stamp_rate(messages, started_ms, ended_ms),
+        "messages_per_s": len(messages) / window_s,
+        "mbit_s": sum(m["bytes"] for m in messages) * 8 / 1e6 / window_s,
+    }

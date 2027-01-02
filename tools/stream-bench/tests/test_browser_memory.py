@@ -40,6 +40,13 @@ class LinuxTest(unittest.TestCase):
             self.assertEqual(browser_memory.linux_bytes(10, proc), 3500 * 1024)
             self.assertIsNone(browser_memory.linux_bytes(99, proc))
 
+    def test_a_process_name_may_end_within_a_character(self):
+        with tempfile.TemporaryDirectory() as proc:
+            self.write(proc, 10, 1, 1000)
+            self.write(proc, 11, 1)
+            Path(proc, "11", "stat").write_bytes(b"11 (na\xc3) S 1 1 1 0")
+            self.assertEqual(browser_memory.linux_bytes(10, proc), 1000 * 1024)
+
     def test_a_process_that_may_not_be_read_leaves_no_figure(self):
         with tempfile.TemporaryDirectory() as proc:
             self.write(proc, 10, 1, 1000)

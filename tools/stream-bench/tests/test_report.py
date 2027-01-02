@@ -263,7 +263,7 @@ class PackedTest(unittest.TestCase):
     def test_traffic_for_a_viewer_is_that_of_the_interface_it_uses(self):
         idle, packed = make_result(0), make_packed(1)
         idle["device"]["sent_mbit_s"] = {"lo": 0.0, "eth0": 100.0, "eth1": 0.0}
-        packed["device"]["sent_mbit_s"] = {"lo": 50.0, "eth0": 100.0, "eth1": 10.0}
+        packed["device"]["sent_mbit_s"] = {"lo": 50.0, "eth0": 100.0, "eth1": 10.0, "tun0": 90.0}
         self.assertEqual(report.sent_for_a_viewer([packed], report.group([idle])), 10)
 
     def test_no_more_than_two_scans_may_be_unconfirmed(self):

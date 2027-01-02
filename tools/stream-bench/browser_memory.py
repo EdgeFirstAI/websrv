@@ -30,7 +30,12 @@ def process_tree(parents, root):
     return tree
 
 
-def linux_bytes(root, proc="/proc", read=Path.read_text):
+def read_text(path):
+    """Returns the text of a file, with bytes that are not UTF-8 replaced."""
+    return path.read_text(errors="replace")
+
+
+def linux_bytes(root, proc="/proc", read=read_text):
     """Returns the memory of a process tree: the proportional share of each
     process, in which memory that several processes use counts once, with what
     is swapped out. Returns None if the tree is gone or a process of it may not
@@ -73,7 +78,9 @@ def tree_bytes(root):
         return linux_bytes(root)
     if sys.platform == "darwin":
         try:
-            result = subprocess.run(TOP, capture_output=True, text=True, timeout=TOP_TIMEOUT_S)
+            result = subprocess.run(
+                TOP, capture_output=True, text=True, errors="replace", timeout=TOP_TIMEOUT_S
+            )
         except (OSError, subprocess.TimeoutExpired):
             return None
         return macos_bytes(root, result.stdout)

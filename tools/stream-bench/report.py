@@ -220,7 +220,7 @@ def sent_for_a_viewer(results, others):
     """Returns the Mbit/s that the device sent for each viewer, above what it
     sent without one, on the network interface where that is the most. Returns
     None if there is no run without a viewer or websrv ran on the viewers'
-    computer."""
+    computer. An interface that only some of the runs have is left out."""
     if any(result.get("local") for result in results):
         return None
     viewers = results[0]["config"]["viewers"]
@@ -233,7 +233,7 @@ def sent_for_a_viewer(results, others):
             return result["device"]["sent_mbit_s"].get(interface)
 
         sent, idle = median_of(results, read), median_of(idle_results, read)
-        return None if sent is None else sent - (idle or 0)
+        return None if None in (sent, idle) else sent - idle
 
     names = {name for result in results for name in result["device"]["sent_mbit_s"]} - {"lo"}
     found = [rate for rate in map(added, names) if rate is not None]

@@ -310,12 +310,13 @@ def summarize_memory(samples):
 
 def _covers(samples, window_s):
     """Returns whether readings reach from the start to the end of `window_s`
-    seconds, give or take a tenth of it or two readings."""
+    seconds without a gap, give or take a tenth of it or two readings."""
     if len(samples) < 2:
         return False
     times = [sample["atMs"] / 1000 for sample in samples]
-    interval = statistics.median(b - a for a, b in zip(times, times[1:]))
-    return times[-1] - times[0] >= window_s - max(window_s / 10, 2 * interval)
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    allowed = max(window_s / 10, 2 * statistics.median(gaps))
+    return max(*gaps, window_s - (times[-1] - times[0])) <= allowed
 
 
 def summarize_page(report, offsets, ended_ms, period=None, processes=()):

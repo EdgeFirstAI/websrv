@@ -295,7 +295,8 @@ def websrv_rows(results, others, baseline=None):
 
 
 def rate_rows(results, others):
-    """Returns a row for each rate topic, against the run with no viewer."""
+    """Returns a row for each rate topic, against the run with no viewer. A
+    rate that is missing from a repeat is never within its target."""
     idle = with_viewers(results, 0, others)
     rows = []
     for topic in results[0]["topics"]:
@@ -309,6 +310,8 @@ def rate_rows(results, others):
         if change is not None:
             measured += f", {change:+.1f}%"
         verdict = NOT_MEASURED if change is None else judge(abs(change), 2)
+        if verdict == MET and None in map(read, [*results, *idle]):
+            verdict = UNDECIDED
         rows.append((f"Rate of `{topic}`", "within 2% of no viewer", measured, verdict))
     return rows
 
@@ -347,21 +350,19 @@ def bandwidth_row(results):
 def memory_rows(results):
     """Returns the rows on the growth of the browser's memory. The processes
     decide if they were measured for every viewer, and otherwise the page's
-    heap."""
+    heap, if that was."""
 
     def growth(name):
         summaries = [viewer["summary"] for result in results for viewer in result["viewers"]]
         found = [memory for summary in summaries if (memory := summary.get(name))]
         values = [memory["last_mb"] / memory["first_mb"] - 1 for memory in found]
-        return max(values, default=None), len(values) == len(summaries)
+        return max(values, default=None) if len(values) == len(summaries) else None
 
     def text(value):
         return "-" if value is None else f"{100 * value:+.1f}%"
 
     target = f"at most {100 * MEMORY_GROWTH:.0f}% more"
-    (processes, complete), (heap, _) = growth("process_memory"), growth("memory")
-    if not complete:
-        processes = None
+    processes, heap = growth("process_memory"), growth("memory")
     decides = processes is None
     return [
         (
@@ -381,8 +382,8 @@ def memory_rows(results):
 
 def range_verdict(results, name, limit):
     """Returns the verdict on the range `name` of every viewer's scans, which
-    must not go over `limit`. It is not decided if a range is missing and none
-    is above the limit."""
+    must not go over `limit`. It is not decided if a range or the times of some
+    scans are missing and no range is above the limit."""
     ranges = [
         scans.get(name) or (None, None) for result in results for scans in viewer_scans(result)
     ]
@@ -391,7 +392,7 @@ def range_verdict(results, name, limit):
         return NOT_MEASURED
     if max(least for least, _ in known) > limit:
         return MISSED
-    complete = len(known) == sum(len(result["viewers"]) for result in results)
+    complete = len(known) == len(ranges) and all_timed(results)
     return MET if complete and max(most for _, most in known) <= limit else UNDECIDED
 
 

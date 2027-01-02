@@ -322,6 +322,10 @@ def summarize_page(report, offsets, ended_ms, period=None, processes=()):
     """Summarizes everything in a page's report. Takes the same as
     `summarize_scans`, and the memory readings of the browser's processes."""
     window_s = (ended_ms - report["startedMs"]) / 1000
+
+    def memory(samples):
+        return summarize_memory(samples) if _covers(samples, window_s) else None
+
     frames = report["frames"]
     durations = [task["durationMs"] for task in report["longTasks"]]
     return {
@@ -336,8 +340,8 @@ def summarize_page(report, offsets, ended_ms, period=None, processes=()):
             "total_ms": sum(durations),
             "max_ms": max(durations, default=0),
         },
-        "memory": summarize_memory(report["memory"]),
-        "process_memory": summarize_memory(processes) if _covers(processes, window_s) else None,
+        "memory": memory(report["memory"]),
+        "process_memory": memory(processes),
     }
 
 

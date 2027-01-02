@@ -324,8 +324,8 @@ class PageTest(unittest.TestCase):
         report["memory"] = [
             {"atMs": START_MS + i * 10_000, "usedBytes": 50e6 + i * 1e6} for i in range(13)
         ]
-        summary = analysis.summarize_page(report, [], START_MS + 10_000)
-        self.assertEqual(summary["frames"]["per_s"], 60)
+        summary = analysis.summarize_page(report, [], START_MS + 120_000)
+        self.assertEqual(summary["frames"]["per_s"], 5)
         self.assertEqual(summary["frames"]["interval_ms"]["max"], 50)
         self.assertEqual(summary["long_tasks"], {"count": 2, "total_ms": 116, "max_ms": 61})
         self.assertAlmostEqual(summary["memory"]["slope_mb_per_min"], 6)
@@ -333,7 +333,7 @@ class PageTest(unittest.TestCase):
         self.assertAlmostEqual(summary["memory"]["last_mb"], 61)
         self.assertAlmostEqual(summary["memory"]["minutes"], 2)
 
-    def test_the_memory_of_the_processes_needs_readings_of_the_whole_run(self):
+    def test_memory_needs_readings_of_the_whole_run(self):
         readings = [{"atMs": i * 5000, "usedBytes": 50e6} for i in range(361)]
         for taken, expected in (
             (readings, True),
@@ -346,8 +346,10 @@ class PageTest(unittest.TestCase):
         ):
             report = make_report([], 0)
             ended_ms = report["startedMs"] + 1_801_000
+            report["memory"] = [{**r, "atMs": r["atMs"] + report["startedMs"]} for r in taken]
             summary = analysis.summarize_page(report, [], ended_ms, None, taken)
             self.assertEqual(summary["process_memory"] is not None, expected)
+            self.assertEqual(summary["memory"] is not None, expected)
 
 
 class TopicTest(unittest.TestCase):

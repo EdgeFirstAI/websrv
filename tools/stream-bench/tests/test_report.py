@@ -239,6 +239,26 @@ class TargetsTest(unittest.TestCase):
         rows = {r[0]: r for r in report.websrv_rows(list(now.values())[2], now)}
         self.assertEqual(rows[name][3], "not measured")
 
+    def test_a_rate_is_met_only_if_every_repeat_has_it(self):
+        name = "Rate of `odometry`"
+        runs = [make_result(2), make_result(2, repeat=2)]
+        idle = [make_result(0), make_result(0, repeat=2)]
+        self.assertEqual(verdicts(*runs, *idle)[name], "met")
+        silent = make_result(2, repeat=3, hz=None)
+        self.assertEqual(verdicts(*runs, silent, *idle)[name], "not decided")
+        silent = make_result(0, repeat=3, hz=None)
+        self.assertEqual(verdicts(*runs, *idle, silent)[name], "not decided")
+        slow = [make_result(2, hz=9), make_result(2, repeat=2, hz=None)]
+        self.assertEqual(verdicts(*slow, *idle)[name], "missed")
+
+    def test_scans_ahead_are_met_only_with_the_times_of_every_viewer(self):
+        packed = {"unconfirmed_range": [1, 2]}
+        self.assertEqual(
+            report.range_verdict([make_result(**packed)], "unconfirmed_range", 2), "met"
+        )
+        few = make_result(repeat=2, timed=10, **packed)
+        self.assertEqual(report.range_verdict([few], "unconfirmed_range", 2), "not decided")
+
     def test_memory_needs_a_long_run(self):
         self.assertEqual(verdicts(make_result(1)), {})
         found = verdicts(make_result(1, duration=1800))
@@ -510,6 +530,12 @@ class BrowserMemoryTest(unittest.TestCase):
             rows = self.rows(*results)
             self.assertEqual(rows[self.PROCESSES][2:], ("-", "not measured"))
             self.assertEqual(rows[self.HEAP][1:], ("at most 10% more", "+5.0%", "met"))
+
+    def test_the_heap_decides_only_if_it_was_measured_for_every_viewer(self):
+        missing = self.result(None)
+        missing["viewers"][0]["summary"]["memory"] = None
+        rows = self.rows(self.result(None), missing)
+        self.assertEqual(rows[self.HEAP][1:], ("at most 10% more", "-", "not measured"))
 
     def test_both_figures_are_named_in_the_tables(self):
         text = report.render([self.full()])
